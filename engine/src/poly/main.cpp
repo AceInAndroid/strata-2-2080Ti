@@ -1649,6 +1649,8 @@ int serve(Session& ss) {
         if (guessing) {
             try {
                 engine.keep_step(kept.data());
+                if (which.size() == 2 && std::getenv("SHALE_BATCH_TRACE"))
+                    std::fprintf(stderr,"shale-kept extra=%d,%d\n",kept[0]-1,kept[1]-1);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());

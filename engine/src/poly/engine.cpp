@@ -2313,6 +2313,7 @@ void Engine::shrink_cache(size_t bytes) {
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
     };
     std::vector<Held> past;
+    size_t retained_end = 0;
     std::vector<std::vector<Held>> low((size_t) n_trade_);   // the cached ones before the cut, by slot size
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -2320,8 +2321,12 @@ void Engine::shrink_cache(size_t bytes) {
         for (int e = 0; e < n_expert_; ++e) {
             const uint8_t* s = L.slot[(size_t) e];
             if (!s) continue;
-            if ((size_t) (s - exp_) + L.slot_bytes > end) past.push_back(held(il, e));
-            else low[(size_t) L.trade].push_back(held(il, e));
+            const size_t slot_end = (size_t) (s - exp_) + L.slot_bytes;
+            if (slot_end > end) past.push_back(held(il, e));
+            else {
+                retained_end = std::max(retained_end, slot_end);
+                low[(size_t) L.trade].push_back(held(il, e));
+            }
         }
     }
     if (!past.empty()) {
@@ -2365,8 +2370,13 @@ void Engine::shrink_cache(size_t bytes) {
         std::fprintf(stderr, "cache-evict pos=%d layer=%zu count=%d gu=%d down=%d\n", pos_, i,
                      evicted[i], int(layers_[i].gu_soa), int(layers_[i].d_soa));
     vmm_unmap(arena_, cut);
-    if (cut > kTail) zero_vram(exp_ + end, kTail);
-    exp_at_ = std::min(exp_at_, end);
+    // Trades reuse equal-sized slots. Reclaim the partial slot at the cut
+    // instead of accumulating an unusable gap on each shrink/grow cycle.
+    if (std::getenv("SHALE_CACHE_TRACE"))
+        std::fprintf(stderr, "cache-tail cut=%zu retained=%zu reclaimed=%zu\n",
+                     cut, retained_end, std::min(exp_at_, end) - retained_end);
+    exp_at_ = retained_end;
+    if (cut > kTail) zero_vram(exp_ + exp_at_, kTail);
     staged_il_ = -1;
     ring_il_ = -1;
 }
@@ -10745,7 +10755,13 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return opt_.batch_mtp && draft_ && !draft_h_from_residual() && step_h_ && !block_guess_ && !next_ && !pass_ &&
+    static const bool residual_mtp = [] {
+        const char* v = std::getenv("SHALE_Q4_BATCH_MTP");
+        return v && std::atoi(v) == 1;
+    }();
+    const bool compatible = !draft_h_from_residual() || (residual_mtp && opt_.batch == 2 &&
+        streams() == 4 && draft_h_floats() == 4 * n_embd_ && step_rows_alone() >= 4);
+    return opt_.batch_mtp && draft_ && compatible && step_h_ && !block_guess_ && !next_ && !pass_ &&
            batch_heads() && (rec_n_ == 0 || (rows_snaps() && step_snap_));
 }
 
@@ -10914,8 +10930,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (guesses)
             for (int i = r0, j = 0; i < r0 + m; ++i, ++j) {
                 if (i > r0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
-                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * e_row,
-                                   xn_ + (size_t) (i - r0) * e_row, e_row * sizeof(float), cudaMemcpyDeviceToDevice,
+                const size_t width = (size_t) draft_h_floats();
+                const float* hidden = draft_h_from_residual() ? r_ : xn_;
+                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * width,
+                                   hidden + (size_t) (i - r0) * width, width * sizeof(float), cudaMemcpyDeviceToDevice,
                                    cs(st_)),
                    "step");
             }
@@ -11262,6 +11280,11 @@ void Engine::keep_step(const int* kept) {
         if (!draft_) continue;
         hold(step_seqs_[i]);
         const int32_t* t = step_tok_.data() + 2 * i;
+        if (draft_h_from_residual()) {
+            // Qwen4 refreshes the draft KV and rolls its four-stream residual forward.
+            draft_rows(t, ahead_pos_ == pos_ && t[0] == ahead_tok_ ? 1 : 0, k);
+            continue;
+        }
         for (int j = ahead_pos_ == pos_ && t[0] == ahead_tok_ ? 1 : 0; j < k; ++j) {
             ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_ + (size_t) j * e, e * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
@@ -11280,7 +11303,7 @@ void Engine::keep_step(const int* kept) {
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
         // the output the next token pairs with
-        if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+        if (draft_ && !draft_h_from_residual()) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;
@@ -11353,6 +11376,18 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
+    if (draft_h_from_residual()) {
+        // Per-sequence draft KV and residuals; the target still verifies all rows in one step.
+        try {
+            for (int i = 0; i < n; ++i) {
+                hold(seqs[i]);
+                float prob = 0;
+                guesses[i] = pos_ + 2 <= opt_.max_context ? draft(tokens[i], 0, &prob) : -1;
+            }
+        } catch (...) { hold(home); throw; }
+        hold(home);
+        return;
+    }
     const size_t e = (size_t) n_embd_;
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
