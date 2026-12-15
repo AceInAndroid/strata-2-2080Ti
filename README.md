@@ -1,8 +1,8 @@
-# Strata 2 2080 Ti | Shale SM75 dev23
+# Strata 2 2080 Ti | Shale SM75 dev24b
 
 Experimental Windows build based on [Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982). Tested on an RTX 2080 Ti 22 GB with CUDA 13.2, MSVC 19.44 and Qwen4-35B-A3B GSQ-RCO IQ3_XXS. The upstream README follows below.
 
-Short-request settings for the dev23 run (PowerShell, before launching the engine):
+Development baseline `dev24b`: enable expert refill after KV shrink with the settings below (PowerShell, before launching the engine). The test used two slots, the VRAM pool, zero expert swaps and a prompt batch of 1024.
 
 ```powershell
 $env:SHALE_GR_SPLIT='1'
@@ -12,9 +12,10 @@ $env:SHALE_SM75_QKV4='1'
 $env:SHALE_SHORT_PAIR_TAIL='1'
 $env:SHALE_SM75_OUT4='1'
 $env:SHALE_MOE_PAIRS='1'
+$env:SHALE_KV_REFILL='1'
 ```
 
-One dual-client run: 190/200 exact ID replies, median time to first token 236 ms on exact replies. Three long-context retrievals returned the expected data; one used Markdown fences. Experimental fast prefill was disabled. This is a development snapshot, not a stability release.
+With `SHALE_ADMIT_TRACE=1` and experimental fast prefill disabled, three dual-client runs each returned 190/200 exact ID replies. Median time to first token on exact replies was 220.50 ms after startup, 222.82 ms after two 128K prompts and 234.47 ms on the repeat. Both long prompts returned the expected JSON without fences. No short request exercised co-read. This baseline does not certify 256K, vision, tool calls or sustained production use.
 
 ## Shale (v0.5)
 

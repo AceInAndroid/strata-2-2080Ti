@@ -2135,6 +2135,11 @@ int serve(Session& ss) {
                 ss.co_read.clear();
                 pictures.release_views();
             }
+            if (n <= 128 && std::getenv("SHALE_ADMIT_TRACE")) {
+                std::fprintf(stderr,"shale-admit n=%lld slot=%d co=%zu ahead=%d reused=%lld cached=%d first=%d\n",
+                             (long long)n, admit, co_used.size(), (int)ahead, (long long)resume,
+                             engine.cached_experts(), (int)first);
+            }
             if (r.gave_way >= 0) {
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};

@@ -2251,6 +2251,23 @@ size_t Engine::trim_card_kv(int64_t end) {
         freed += had - k.mapped;
     }
     kv_rows_ = rows;
+    // Reuse already committed pool pages at the request boundary. The normal
+    // growth policy measures external headroom, not pages just returned by KV.
+    static const bool refill = [] {
+        const char* v = std::getenv("SHALE_KV_REFILL");
+        return v && std::atoi(v) == 1;
+    }();
+    if (refill && freed && pool_on_ && pool_claimed_ && vmm_ && !split_ &&
+        opt_.batch == 2 && n_swap_ == 0 && expert_cap_ < 0 && !freeze_experts_ && decode_graph_sm75()) {
+        const size_t have = vpool_bytes(), slack = 2 * kv_step_bytes();
+        const size_t bytes = have > slack ? (have - slack) / kArenaPiece * kArenaPiece : 0;
+        if (bytes && evaluate_vram_budget(vram_budget_config(), query_vram_snapshot(0, true)).action !=
+                         VramPressureAction::ShrinkAndFree) {
+            const int added = grow_cache(bytes);
+            std::fprintf(stderr, "shale-refill freed=%zu pool=%zu budget=%zu added=%d cached=%d\n",
+                         freed, have, bytes, added, cached_experts());
+        }
+    }
     return freed;
 }
 
