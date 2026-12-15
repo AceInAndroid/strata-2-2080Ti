@@ -1,0 +1,49 @@
+{
+  "_comment": "Shale v0.5 Hardware-Verified Preset for Modded RTX 2080 Ti 22GB (sm_75, 7400 MHz MEM / +90 MHz GR). Replace /path/to/... placeholders before launching.",
+  "exe": "./build-shale-sm75/strata-poly",
+  "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf",
+  "tokenizer": "/path/to/qwen4/tokenizer",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.9
+  },
+  "env": {
+    "STRATA_PF_I8MMA_TURING": "1",
+    "STRATA_Q8_V70": "1",
+    "STRATA_GDN_MMA_TURING": "1",
+    "STRATA_DECODE_GRAPH_SM75": "1",
+    "STRATA_DECODE_KERNELS_SM75": "1",
+    "STRATA_DECODE_P3_SM75": "1",
+    "STRATA_LMHEAD_PRUNE_SM75": "1",
+    "STRATA_PF_SM75_COMPACT": "1",
+    "STRATA_DECODE_V02_SM75": "1",
+    "STRATA_UVA_QSA": "1",
+    "STRATA_SPEC_REJECT": "1",
+    "STRATA_TAIL_GRAPH": "1",
+    "STRATA_Q6K_IMMA_ALLM": "1",
+    "STRATA_DENSE_SPLITK4": "1",
+    "STRATA_QSA_INDEX_OPT": "1",
+    "STRATA_DENSE_V05": "1",
+    "STRATA_GR_V05": "15",
+    "STRATA_GDN_V05": "1",
+    "STRATA_D4_V05": "15",
+    "STRATA_MOE_V05": "1",
+    "STRATA_D6B_V05": "7",
+    "STRATA_GPU_PENALTY_V05": "1"
+  },
+  "args": [
+    "--kv", "q8_0",
+    "--kv-resident", "131072",
+    "--max-context", "524288",
+    "--prompt-batch", "2048",
+    "--lookup", "3",
+    "--window", "8",
+    "--vram-pool",
+    "--expert-swaps", "0",
+    "--cpu-share", "0",
+    "--draft-vocab-file", "/path/to/qwen4-draft-131072-enzh.bin",
+    "--draft-model", "/path/to/qwen4-mtp-1207.gguf"
+  ]
+}
