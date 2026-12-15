@@ -145,7 +145,11 @@ void Qwen4::load_geometry() {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (qwen4_sm75() && std::getenv("STRATA_Q8_V70") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_Q8_V70", "1");
+#else
         setenv("STRATA_Q8_V70", "1", 0);
+#endif
         std::fprintf(stderr, "strata-poly: Qwen4 sm_75: Q8_0 V70 unrolled GEMV on by default "
                              "(STRATA_Q8_V70=0 disables it)\n");
     }
@@ -1158,6 +1162,58 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 
 #if !defined(STRATA_GPU_METAL)
     bool down_done = false;
+    static const bool split_short = std::getenv("SHALE_GR_SPLIT") != nullptr;
+    const bool split = split_short && n > 1 && n <= 128 && w.down_inject.p &&
+                       w.down_inject.type == 8 && w.up.type == 8 && !first_i8m && !xn_is_f16;
+    if (split) {
+        static const int reuse_q8 = [] {
+            if (const char* mask = std::getenv("SHALE_GR_MASK")) return std::atoi(mask) & 3;
+            const char* v = std::getenv("SHALE_GR_REUSE_Q8");
+            return v && std::atoi(v)==1 ? 3 : 0;
+        }();
+        static const char* qpath = std::getenv("SHALE_GR_Q8_FILE");
+        const bool audit = qpath && !recording_ && !opt_.graphs && pos_+n<=40;
+        if ((reuse_q8 || audit) && n <= 8 && q_first && q_up && gr_lo_q8_) {
+            auto compare = [&](int stage,float* x,void* fused,int width) {
+                if (!audit) return;
+                static FILE* f = std::fopen(qpath,"wb");
+                const int len = n * (int)kernels::native_q8_1_bytes(width);
+                const int header[]={stage,(int)pos_,n,width};
+                if (!f || std::fwrite(header,4,4,f)!=4) throw std::runtime_error("Q8 trace header");
+                auto save = [&](const void* ptr,int bytes) {
+                    std::vector<unsigned char> buf(bytes);
+                    if (cudaMemcpyAsync(buf.data(),ptr,bytes,cudaMemcpyDeviceToHost,(cudaStream_t)st_)!=cudaSuccess ||
+                        cudaStreamSynchronize((cudaStream_t)st_)!=cudaSuccess || std::fwrite(buf.data(),1,bytes,f)!=bytes)
+                        throw std::runtime_error("Q8 trace data");
+                };
+                save(x,n*width*4);
+                save(fused,len);
+                kernels::native_quantize_q8_1(x,q8_,width*n,1,st_);
+                save(q8_,len);
+                std::fflush(f);
+            };
+            // Norm already wrote Q8_1. Finish consuming it before quantizing SiLU.
+            lin(w.down_inject,gr_xn_,gr_lo_inj_,n,(reuse_q8&1) ? q8_ : nullptr);
+            if (reuse_q8&1) compare(1,gr_xn_,q8_,hc_dim_);
+            q4_gr_split_silu_quant(gr_lo_inj_,gr_lo_,((reuse_q8&2)||audit) ? gr_lo_q8_ : nullptr,out_inj,hc_lr_,hc_,n,st_,nullptr);
+            lin(w.up,gr_lo_,gr_gate_,n,(reuse_q8&2) ? gr_lo_q8_ : nullptr);
+            compare(2,gr_lo_,gr_lo_q8_,hc_lr_);
+            if (out_mixed == xn_) clear_mq_i8m();
+            q4_gr_gate_mean_quant(gr_xn_,gr_gate_,out_mixed,out_xq,n_embd_,hc_,n,st_,nullptr,false);
+            return;
+        }
+        // Keep Q8 activation blocks at the same granularity on both sides of kStageRows.
+        for (int i = 0; i < n; i += 8) {
+            const int rows = std::min(8,n-i);
+            lin(w.down_inject,gr_xn_ + i*hc_dim_,gr_lo_inj_ + i*(hc_lr_+hc_),rows,nullptr);
+        }
+        q4_gr_split_silu_quant(gr_lo_inj_,gr_lo_,nullptr,out_inj,hc_lr_,hc_,n,st_,nullptr);
+        for (int i = 0; i < n; i += 8)
+            lin(w.up,gr_lo_ + i*hc_lr_,gr_gate_ + i*hc_dim_,std::min(8,n-i),nullptr);
+        if (out_mixed == xn_) clear_mq_i8m();
+        q4_gr_gate_mean_quant(gr_xn_,gr_gate_,out_mixed,out_xq,n_embd_,hc_,n,st_,nullptr,false);
+        return;
+    }
     if (n >= 1 && n <= 8 && gr_q8_cnt_) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
         if (w.down_inject.p && (w.down_inject.soa == 0 || w.down_inject.soa == 2) && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
@@ -1642,14 +1698,75 @@ void Qwen4::gdn(Block& B, int n) {
     if (!rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
         const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
         float* ys[2] = {qkv_gate_, beta_alpha_};
-        if (!lin_mixed(ws, ys, 2, n)) {
+        static const char* audit = std::getenv("SHALE_GDN_FILE");
+        static const bool proj2 = std::getenv("SHALE_PROJ_PAIRS") != nullptr;
+        const bool inspect = audit && !opt_.graphs && !recording_ && !windowed_ && !snap_bits_ && !in_step_ && &B==&blocks_[0] && pos_+n<=48;
+        const size_t stride_q = kernels::native_q8_1_bytes(n_embd_);
+        std::vector<unsigned char> input;
+        if (inspect) {
+            input.resize(stride_q*n);
+            if (!xq_ || cudaMemcpyAsync(input.data(),xq_,input.size(),cudaMemcpyDeviceToHost,(cudaStream_t)st_)!=cudaSuccess ||
+                cudaStreamSynchronize((cudaStream_t)st_)!=cudaSuccess) throw std::runtime_error("GDN input trace");
+        }
+        const bool split=proj2 && opt_.batch==2 && !windowed_ && !snap_bits_ && !in_step_ && n>=3 && n<=4 && xq_;
+        const bool mixed=!split && lin_mixed(ws,ys,2,n);
+        if (inspect && pos_==0) std::fprintf(stderr,"GDN projection n=%d mixed=%d split=%d type=%d soa=%d dims=%dx%d beta=%d/%d\n",n,mixed,split,(int)ws[0]->type,ws[0]->soa,ws[0]->n_out,ws[0]->n_in,(int)ws[1]->type,ws[1]->soa);
+        if (split) {
+            static const bool logged=(std::fprintf(stderr,"GDN projection pairs active n=%d\n",n),true);
+            (void)logged;
+            for (int t=0;t<n;t+=2) for (int j=0;j<2;++j)
+                lin(*ws[j],xn_+t*n_embd_,ys[j]+t*ws[j]->n_out,std::min(2,n-t),(const unsigned char*)xq_+t*stride_q);
+        } else if (!mixed) {
             lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
             lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
         }
         const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
                           (d_inner_ % 32 == 0);
-        if (gdn_pp_active_ && B.gdn_idx >= 0 && n <= gdn_pp_max_win_) {
+        static const bool pairs = std::getenv("SHALE_GDN_PAIRS") != nullptr;
+        const bool pp = gdn_pp_active_ && B.gdn_idx >= 0 && n <= gdn_pp_max_win_;
+        const bool ordinary = !windowed_ && !snap_bits_ && !in_step_;
+        auto capture = [&](float* state) {
+            if (!audit || opt_.graphs || recording_ || !ordinary || &B != &blocks_[0] || pos_+n>48) return;
+            static FILE* file = std::fopen(audit,"wb");
+            if (!file) throw std::runtime_error("GDN trace open");
+            auto dump = [&](int part,const void* src,int width,int count) {
+                const int hdr[] = {part,(int)pos_,count,width,n};
+                std::vector<unsigned char> bytes((size_t)width*count);
+                if (cudaMemcpyAsync(bytes.data(),src,bytes.size(),cudaMemcpyDeviceToHost,(cudaStream_t)st_)!=cudaSuccess ||
+                    cudaStreamSynchronize((cudaStream_t)st_)!=cudaSuccess ||
+                    std::fwrite(hdr,sizeof(int),5,file)!=5 || std::fwrite(bytes.data(),1,bytes.size(),file)!=bytes.size())
+                    throw std::runtime_error("GDN trace copy");
+            };
+            const int hdr[]={9,(int)pos_,n,(int)stride_q,n};
+            if (std::fwrite(hdr,sizeof(int),5,file)!=5 || std::fwrite(input.data(),1,input.size(),file)!=input.size())
+                throw std::runtime_error("GDN input write");
+            dump(0,qkv_gate_,4*(conv_dim_+d_inner_),n);
+            dump(1,beta_alpha_,8*v_heads_,n);
+            dump(2,qkv_,4*conv_dim_,n);
+            dump(3,alpha_,4*v_heads_,n);
+            dump(4,beta_,4*v_heads_,n);
+            dump(5,state,4*d_inner_*s_dim_,1);
+            dump(6,gated_,4*d_inner_,n);
+            if (q_wo) dump(7,q8_,kernels::native_q8_1_bytes(d_inner_),n);
+            dump(8,B.past,12*conv_dim_,1);
+            std::fflush(file);
+        };
+        float* current = pp && gdn_active_bank_ ? B.s_alt : B.s;
+        if (pairs && ordinary && opt_.batch==2 && !pp && n>2 && n<=4) {
+            static const bool logged = (std::fprintf(stderr,"GDN pair split active n=%d\n",n),true);
+            (void)logged;
+            for (int t=0;t<n;t+=2) {
+                void* dst = q_wo ? (unsigned char*)q8_ + t*kernels::native_q8_1_bytes(d_inner_) : nullptr;
+                q4_gdn_decode_fused(qkv_gate_+t*(conv_dim_+d_inner_),beta_alpha_+2*t*v_heads_,fp(B.conv),B.past,
+                    qkv_+t*conv_dim_,alpha_+t*v_heads_,beta_+t*v_heads_,fp(B.dt),fp(B.a),current,fp(B.o_norm),
+                    gated_+t*d_inner_,dst,s_dim_,v_heads_,k_heads_,std::min(2,n-t),rms_eps_,st_,nullptr,nullptr,0,0);
+            }
+            capture(current);
+            lin(B.wo,gated_,ao_,n,q_wo ? q8_ : nullptr);
+            return;
+        }
+        if (pp) {
             const bool use_ind = (q4_d4_v05_mask() & 1) && d_gdn_bank_ != nullptr;
             if (windowed_ && n > 1) {
                 const size_t past_n = size_t(3) * (size_t) conv_dim_;
@@ -1684,6 +1801,7 @@ void Qwen4::gdn(Block& B, int n) {
                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, nullptr, 0, 0u);
                 }
             }
+            capture(current);
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -1693,6 +1811,7 @@ void Qwen4::gdn(Block& B, int n) {
                             snap_bits_ ? snap_at_ + (B.past - state_) : nullptr,
                             snap_bits_ ? snap_at_ + (B.s - state_) : nullptr,
                             rec_n_, snap_bits_);
+        capture(current);
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
@@ -3214,6 +3333,21 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 // ---- Layer Composition & Output ----
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
+    const auto tap = [&](int part, const float* v, int width) {
+        static const char* path = std::getenv("SHALE_HEAD_FILE");
+        static const bool deep = std::getenv("SHALE_DEEP_TRACE") != nullptr;
+        if (!path || (!deep && il != 0) || pos_ + n > (deep ? 48 : 40) || recording_ || opt_.graphs) return;
+        static FILE* file = std::fopen(path,"wb");
+        if (!file) throw std::runtime_error("cannot open head trace");
+        std::vector<float> host((size_t)n*width);
+        if (cudaMemcpyAsync(host.data(),v,host.size()*sizeof(float),cudaMemcpyDeviceToHost,(cudaStream_t)st_) != cudaSuccess ||
+            cudaStreamSynchronize((cudaStream_t)st_) != cudaSuccess) throw std::runtime_error("head trace");
+        const int hdr[] = {il,part,(int)pos_,n,width};
+        std::fwrite(hdr,sizeof(int),5,file);
+        std::fwrite(host.data(),sizeof(float),host.size(),file);
+        std::fflush(file);
+    };
+    tap(0,r_,hc_dim_);
     Block& B = blocks_[(size_t) il];
     if (il == lo_) {
         gr_deferred_write_ = false;
@@ -3228,6 +3362,30 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         dbg("ple", il, r_, hc_dim_);
     }
     void* const eff_xq = (mmq_ && n >= kStageRows && (pf_m4_fuse_mask() & 2)) ? nullptr : xq_;
+    static const bool trace_gr = std::getenv("SHALE_GR_TRACE") != nullptr;
+    if (trace_gr && !opt_.graphs && !recording_ && il == 0 && pos_ + n <= 40) {
+        // Shadow replay before gr_read regenerates the live outputs.
+        const auto& w = B.hc_attn;
+        if (deferred || deferred_moe || !w.down_inject.p || w.down_inject.n_out != hc_lr_ + hc_)
+            throw std::runtime_error("unsupported GR trace layout");
+        if (pos_ == 0) std::fprintf(stderr,"GR replay n=%d ple=%d down=%d up=%d stage=%d\n",
+            n,(int)B.has_ple,(int)w.down_inject.type,(int)w.up.type,kStageRows);
+        tap(3,r_,hc_dim_);
+        auto quant = [&](const Dev& d) -> void* {
+            return d.type != kTypeF32 && d.type != kTypeBF16 &&
+                !(mmq_ && n >= kStageRows && Mmq::fits((int)d.type,d.n_out,d.n_in)) ? q8_ : nullptr;
+        };
+        q4_gr_norm_quant(r_,fp(w.norm),gr_xn_,quant(w.down_inject),n_embd_,hc_,n,rms_eps_,st_,nullptr);
+        tap(4,gr_xn_,hc_dim_);
+        lin(w.down_inject,gr_xn_,gr_lo_inj_,n,quant(w.down_inject));
+        tap(5,gr_lo_inj_,hc_lr_+hc_);
+        q4_gr_split_silu_quant(gr_lo_inj_,gr_lo_,quant(w.up),gr_inj_attn_,hc_lr_,hc_,n,st_,nullptr);
+        tap(6,gr_lo_,hc_lr_);
+        lin(w.up,gr_lo_,gr_gate_,n,quant(w.up));
+        tap(7,gr_gate_,hc_dim_);
+        q4_gr_gate_mean_quant(gr_xn_,gr_gate_,xn_,nullptr,n_embd_,hc_,n,st_,nullptr,false);
+        tap(8,xn_,n_embd_);
+    }
     bool skip_attn_f32 = false;
 #if !defined(STRATA_GPU_METAL)
     if (!opt_.dump && !rows_of_ && !recording_ && !basinkv_on() && n >= 256 && (pf_m13_opt_mask() & 1)) {
@@ -3270,6 +3428,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
+    tap(1,xn_,n_embd_);
     bool can_ao_f16 = false;
 #if !defined(STRATA_GPU_METAL)
     if (!opt_.dump && !rows_of_ && !recording_ && n >= 256 && (pf_m15_opt_mask() & 4) &&
@@ -3297,9 +3456,12 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const bool ao_f16 = std::exchange(ao_is_f16_, false);
     want_ao_f16_ = false;
     if (!ao_f16) dbg("attn", il, ao_, n_embd_);
+    static const bool deep = std::getenv("SHALE_DEEP_TRACE") != nullptr;
+    if (!ao_f16) tap(deep && !B.gdn ? 9 : 2,ao_,n_embd_);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
+    if (deep && !batched(L,n)) tap(10,rl_,n_expert_);
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {

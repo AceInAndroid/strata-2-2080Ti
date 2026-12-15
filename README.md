@@ -1,4 +1,22 @@
-# Shale (v0.5)
+# Strata 2 2080 Ti | Shale SM75 dev23
+
+Experimental Windows build based on [Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982). Tested on an RTX 2080 Ti 22 GB with CUDA 13.2, MSVC 19.44 and Qwen4-35B-A3B GSQ-RCO IQ3_XXS. The upstream README follows below.
+
+Short-request settings for the dev23 run (PowerShell, before launching the engine):
+
+```powershell
+$env:SHALE_GR_SPLIT='1'
+$env:SHALE_GR_MASK='3'
+$env:SHALE_SHORT_ROWS='4'
+$env:SHALE_SM75_QKV4='1'
+$env:SHALE_SHORT_PAIR_TAIL='1'
+$env:SHALE_SM75_OUT4='1'
+$env:SHALE_MOE_PAIRS='1'
+```
+
+One dual-client run: 190/200 exact ID replies, median time to first token 236 ms on exact replies. Three long-context retrievals returned the expected data; one used Markdown fences. Experimental fast prefill was disabled. This is a development snapshot, not a stability release.
+
+## Shale (v0.5)
 
 **High-efficiency LLM inference engine pushing legacy & budget NVIDIA GPUs to their silicon limits — engineered at the register & SASS level for NVIDIA Turing (`sm_75`).**
 

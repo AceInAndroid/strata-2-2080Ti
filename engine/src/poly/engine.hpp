@@ -1038,6 +1038,7 @@ protected:
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
+    void moe_rows_impl(Layer& L, int il, int n);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);

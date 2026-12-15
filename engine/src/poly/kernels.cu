@@ -5224,7 +5224,7 @@ route_and_group_lpt_sm75_kernel(const float* __restrict__ logits, int n_expert, 
 __global__ void __launch_bounds__(256)
 route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows,
                                     int32_t* __restrict__ ids, float* __restrict__ w,
-                                    RouteIdsGroups* __restrict__ out, uint4* __restrict__ zero_u4, int n_u4) {
+                                    RouteIdsGroups* __restrict__ out, uint4* __restrict__ zero_u4, int n_u4, bool pair_rows) {
     const int tid = int(threadIdx.x);
     if (blockIdx.x > 0) {
         const int zb = int(blockIdx.x) - 1;
@@ -5313,7 +5313,8 @@ route_and_group_lpt_v05_sm75_kernel(const float* __restrict__ logits, int n_expe
         int prev = 0, lead = tid, is_lead = 0, n_g = 0;
         if (tid < count) {
             const int32_t e = se[tid];
-            const uint64_t mask = s_emask[e];
+            // Keep the original slot indices, but group each pair like a two-row launch.
+            const uint64_t mask = s_emask[e] & (pair_rows ? (0xffffULL << (tid & 16)) : ~0ULL);
             const uint64_t below_me = (tid == 0) ? 0ULL : ((1ULL << tid) - 1ULL);
             prev = __popcll(mask & below_me);
             if ((prev & 3) == 0) {
@@ -5382,10 +5383,14 @@ bool route_rows_and_group_lpt_sm75(const float* logits, int n_expert, int n_used
         return 1;
     }();
     if ((moe_v05 & 1) && n_expert <= 256 && n_u4 > 0) {
+        static const bool pair_rows = [] {
+            const char* v = std::getenv("SHALE_MOE_PAIRS");
+            return v && std::atoi(v) == 1;
+        }();
         const int zero_blks = std::min(16, (n_u4 + 255) >> 8);
         route_and_group_lpt_v05_sm75_kernel<<<(unsigned) (1 + zero_blks), 256, 0, cs(stream)>>>(
             logits, n_expert, n_used, rows, ids, w, reinterpret_cast<RouteIdsGroups*>(group_buf),
-            reinterpret_cast<uint4*>(zero_out), n_u4);
+            reinterpret_cast<uint4*>(zero_out), n_u4, pair_rows && rows == 4 && n_used == 8);
         return true;
     }
     route_and_group_lpt_sm75_kernel<<<1, 256, 0, cs(stream)>>>(

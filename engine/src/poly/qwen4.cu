@@ -3113,22 +3113,28 @@ q4_gr_norm_v4_sm75_kernel(float* r, const float* block_out,
             float amx = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
 #pragma unroll
             for (int off = 4; off > 0; off >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, off, 8));
-            const float d = amx * (1.0f / 127.0f);
-            const float id = amx > 0.0f ? (127.0f / amx) : 0.0f;
-            const int q0 = max(-127, min(127, __float2int_rn(o.x * id)));
-            const int q1 = max(-127, min(127, __float2int_rn(o.y * id)));
-            const int q2 = max(-127, min(127, __float2int_rn(o.z * id)));
-            const int q3 = max(-127, min(127, __float2int_rn(o.w * id)));
-            int s = q0 + q1 + q2 + q3;
+            const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amx,127.0f));
+            const int q0 = strata::kernels::q8_1_quant(o.x,d,amx);
+            const int q1 = strata::kernels::q8_1_quant(o.y,d,amx);
+            const int q2 = strata::kernels::q8_1_quant(o.z,d,amx);
+            const int q3 = strata::kernels::q8_1_quant(o.w,d,amx);
+            // Native warp offsets 16,8,4 operate across float4 lanes; 2,1 within each lane.
+            float4 sums=o;
 #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off, 8);
+            for (int off = 4; off > 0; off >>= 1) {
+                sums.x += __shfl_xor_sync(0xffffffffu,sums.x,off,8);
+                sums.y += __shfl_xor_sync(0xffffffffu,sums.y,off,8);
+                sums.z += __shfl_xor_sync(0xffffffffu,sums.z,off,8);
+                sums.w += __shfl_xor_sync(0xffffffffu,sums.w,off,8);
+            }
+            const float s = (sums.x+sums.z)+(sums.y+sums.w);
             QB& blk = q_base[j4 >> 3];
             const uint32_t packed = (uint32_t)(uint8_t)(int8_t)q0
                                   | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
                                   | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
                                   | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
             memcpy(blk.qs + l8 * 4, &packed, 4);
-            if (l8 == 0) blk.ds = __halves2half2(__float2half(d), __float2half(d * (float) s));
+            if (l8 == 0) blk.ds = strata::kernels::q8_1_ds(d,s);
         } else if constexpr (QUANT_MODE == 2) {
             float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
 #pragma unroll

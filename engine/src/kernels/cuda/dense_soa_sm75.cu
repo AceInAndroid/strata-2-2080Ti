@@ -1152,10 +1152,33 @@ void launch_dense_soa_typed_m(const void* w_soa, const Q81Block* x, float* y,
     const int n_tiles = n_out >> 5;
     const bool v05 = dense_v05_enabled();
 
+    // Keep the two-column reduction tree while sharing each weight across four columns.
+    if constexpr (NCOLS == 3 || NCOLS == 4) {
+        static const bool aligned = [] {
+            const char* v = std::getenv("SHALE_SM75_QKV4");
+            if (!v || std::atoi(v) != 1) return false;
+            int dev=0, major=0, minor=0;
+            return cudaGetDevice(&dev)==cudaSuccess &&
+                cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess &&
+                cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)==cudaSuccess && major==7 && minor==5;
+        }();
+        if (aligned && n_in==2048 && n_out==12288) {
+            static const bool logged=(std::fprintf(stderr,"SM75 aligned splitK4 type=%d n=%d\n",TY,NCOLS),true);
+            (void)logged;
+            dense_soa_dp4a_splitk4w_kernel<TY,NCOLS><<<unsigned(n_tiles),128,0,st>>>(tiles,x,y,n_in,n_out);
+            return;
+        }
+    }
+
     // Small-n_out / large-K (e.g. ssm_out/attn_output 2048x4096): deterministic 8-warp Split-K CTA
     if (n_tiles < 128 && n_sb >= 8) {
-        if constexpr (TY == 12 && NCOLS <= 3) {
-            if (v05 && n_tiles >= 32 && n_sb <= 16) {
+        if constexpr (TY == 12 && NCOLS <= 4) {
+            static const bool align_out = [] {
+                const char* v = std::getenv("SHALE_SM75_OUT4");
+                return v && std::atoi(v)==1;
+            }();
+            if (v05 && n_tiles >= 32 && n_sb <= 16 &&
+                (NCOLS<=3 || (align_out && n_in==4096 && n_out==2048))) {
                 static bool init_sk16 = false;
                 if (!init_sk16) {
                     (void) cudaFuncSetAttribute(dense_soa_dp4a_splitk16w_fullx_kernel<TY, NCOLS>,

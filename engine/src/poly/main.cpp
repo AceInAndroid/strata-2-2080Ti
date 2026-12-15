@@ -679,9 +679,12 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                                     text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            const bool scalar = !pictures_any && n <= 128 && co_read.empty() && std::getenv("SHALE_SCALAR_SHORT");
+            const char* small = std::getenv("SHALE_SHORT_ROWS");
+            const int cap = small && !pictures_any && n <= 128 && co_read.empty() ? std::atoi(small) : 0;
+            const int64_t m = last || scalar ? 1 : cap > 0 ? std::min<int64_t>(room,cap) : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
-            if (text && !last) {
+            if (text && !last && !scalar) {
                 kept.inside(i, m, due);
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
@@ -875,6 +878,25 @@ struct Session {
             int df2_acc = 0, df2_rounds = 0;
             engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
+            if (std::getenv("SHALE_PARITY_TRACE") && engine.pos() <= 128) {
+                const float* scores = engine.logits();
+                std::vector<int> top(10, -1);
+                for (int i = 0; i < engine.n_vocab(); ++i) {
+                    int j = 10;
+                    while (j && (top[j-1] < 0 || scores[i] > scores[top[j-1]])) --j;
+                    if (j == 10) continue;
+                    for (int k = 9; k > j; --k) top[k] = top[k-1];
+                    top[j] = i;
+                }
+                std::fprintf(stderr, "parity-first pos=%lld pick=%d", (long long) engine.pos(), (int) t);
+                if (std::getenv("SHALE_FIRST_PROB")) {
+                    double z=0;
+                    for (int i=0;i<engine.n_vocab();++i) z+=std::exp(double(scores[i])-scores[top[0]]);
+                    std::fprintf(stderr," p1=%.9g p2=%.9g",1.0/z,std::exp(double(scores[top[1]])-scores[top[0]])/z);
+                }
+                for (int i : top) if (i >= 0) std::fprintf(stderr, " %d:%.6f", i, scores[i]);
+                std::fprintf(stderr, "\n");
+            }
             while (show(t)) {
                 maybe_shrink_host_ram(false);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
@@ -1604,6 +1626,8 @@ int serve(Session& ss) {
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
                     std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
+                    if (std::getenv("SHALE_PARITY_TRACE"))
+                        std::fprintf(stderr, "parity-end slot=%zu tokens=%lld reason=%s\n", which[i], sl.produced, fin);
                     sl.active = false;
                 }
                 return fin == nullptr;
@@ -2128,6 +2152,21 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        if (std::getenv("SHALE_PARITY_TRACE"))
+            std::fprintf(stderr, "parity-request n=%lld reason=%s produced=%lld\n", n, r.finish, (long long) r.produced);
+        // Finish admission before DONE so a capacity error stays request-local.
+        if (admit >= 0 && !ahead) {
+            try {
+                engine.copy_seq(0, admit + 1);
+            } catch (const strata::poly::KvFull& e) {
+                slots[(size_t) admit] = Slot{};
+                engine.bind(0);
+                std::fprintf(stderr, "strata-poly: admission %d: %s\n", admit, e.what());
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                continue;
+            }
+        }
         // STRATA_REQUEST_LINES=1: one stdout line per finished request, like Strata's own engine (the same summary, to
         // the log on stderr so echo_requests picks it up): prompts, cached, fresh tokens read, and both rates.  Any
         // drafts go in the tail (the server reads them from that; DONE below is what it uses for its figures).
@@ -2157,7 +2196,6 @@ int serve(Session& ss) {
                                  n + 2 <= engine.max_context();
             sl = Slot{};
             try {
-                if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
                 sl.held = ahead ? ids : ss.kept.seq();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
@@ -2175,6 +2213,8 @@ int serve(Session& ss) {
                 sl.t0 = Clock::now();
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
+            if (std::getenv("SHALE_PARITY_TRACE"))
+                std::fprintf(stderr, "parity-start slot=%d n=%lld first=%d ahead=%d active=%d\n", admit, n, (int) first, (int) ahead, (int) goes_on);
             std::fflush(stdout);
         }
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
@@ -2609,6 +2649,23 @@ void on_terminate() {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32) && defined(_M_X64)
+    if (std::getenv("SHALE_CACHE_TRACE")) SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep)->LONG {
+        auto ctx = *ep->ContextRecord;
+        std::fprintf(stderr,"shale exception %08lx\n",ep->ExceptionRecord->ExceptionCode);
+        for (int depth=0; ctx.Rip && depth<32; ++depth) {
+            DWORD64 base=0;
+            auto f=RtlLookupFunctionEntry(ctx.Rip,&base,nullptr);
+            if (!f) break;
+            std::fprintf(stderr,"frame %d main=%d rva=%llx\n",depth,base==(DWORD64)GetModuleHandleW(nullptr),ctx.Rip-base);
+            void* data=nullptr;
+            DWORD64 frame=0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER,base,ctx.Rip,f,&ctx,&data,&frame,nullptr);
+        }
+        std::fflush(stderr);
+        return EXCEPTION_EXECUTE_HANDLER;
+    });
+#endif
     std::set_terminate(on_terminate);
     no_power_throttling();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
