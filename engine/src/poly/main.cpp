@@ -1567,6 +1567,11 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
+            static const bool trace_batch = std::getenv("SHALE_BATCH_TRACE") != nullptr;
+            if (trace_batch && which.size() == 2) {
+                const int drafts = guessing ? int(guess[0] >= 0) + int(guess[1] >= 0) : 0;
+                std::fprintf(stderr, "shale-dual slots=%zu,%zu drafts=%d\n", which[0], which[1], drafts);
+            }
         } catch (const strata::poly::KvFull& e) {
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
