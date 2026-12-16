@@ -124,6 +124,7 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
+    void pass_head_keys(int* keys, int n) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;

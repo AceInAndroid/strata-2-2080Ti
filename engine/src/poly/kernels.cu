@@ -529,7 +529,7 @@ static int poly_bf16_gemv_v06_mask() {
     static const int mask = [] {
         if (!poly_decode_kernels_sm75_on()) return 0;
         const char* v = std::getenv("STRATA_BF16_GEMV_V06");
-        if (v == nullptr || v[0] == '\0') return 0;   // bit0=M2..8, bit1=M1
+        if (v == nullptr || v[0] == '\0') return 0;   // bit0=M2..8, bit1=M1, bit2=ordered M1 K2048
         const int x = std::atoi(v);
         return x <= 0 ? 0 : x;
     }();
@@ -577,8 +577,38 @@ static void launch_gemv_bf16_v06_u4_4r(const uint16_t* w1, const uint16_t* w2, c
     }
 }
 
+// For K=2048 sum_threads() is 512. Preserve the four FMAs per lane,
+// warp XOR tree and increasing warp order of gemv_kernel / gemv_pair_kernel.
+// Only thread zero consumes the partials and they are never reused.
+__global__ void gemv_bf16_ordered_2048(const uint16_t* w1, const uint16_t* w2, const float* x,
+                                      float* y1, float* y2, int n_out1) {
+    __shared__ float partial[16];
+    const bool second = int(blockIdx.x) >= n_out1;
+    const int o = int(blockIdx.x) - (second ? n_out1 : 0);
+    const uint16_t* w = (second ? w2 : w1) + size_t(o) * 2048;
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int j = threadIdx.x + k * 512;
+        acc = fmaf(ldw(w, j), x[j], acc);
+    }
+    acc = warp_sum(acc);
+    if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) sum += partial[i];
+        (second ? y2 : y1)[o] = sum;
+    }
+}
+
 static bool try_gemv_m1_bf16_sm75(const uint16_t* w1, const uint16_t* w2, const float* x,
                                   float* y1, float* y2, int n_in, int n_out1, int n_out2, cudaStream_t s) {
+    if ((poly_bf16_gemv_v06_mask() & 4) && n_in == 2048) {
+        gemv_bf16_ordered_2048<<<n_out1 + n_out2, 512, 0, s>>>(w1, w2, x, y1, y2, n_out1);
+        return true;
+    }
     if ((poly_bf16_gemv_v06_mask() & 2) == 0 || n_in < 1024 || (n_in & 127) != 0) return false;
     if ((((uintptr_t) w1 | (uintptr_t) w2) & 7u) != 0u || (((uintptr_t) x) & 15u) != 0u) return false;
     const int n_tot = n_out1 + n_out2;

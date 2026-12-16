@@ -817,6 +817,9 @@ protected:
     /// Which recording of a layer's head fits n tokens from pos().  Launches that are sized by the rows they read
     /// are recorded once for each size (room()), and the architecture numbers the sizes from 0.
     virtual int head_key(int il, int n) const { (void) il, (void) n; return 0; }
+    virtual void pass_head_keys(int* keys, int n) const {
+        for (int il = lo_; il < hi_; ++il) keys[il - lo_] = head_key(il, n);
+    }
     /// The same for a layer's tail, whose recording is one for every size unless the architecture has several (a
     /// layer that runs more than once a token, each time with a state of its own).
     virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }

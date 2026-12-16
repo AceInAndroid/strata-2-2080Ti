@@ -2743,6 +2743,17 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
     }
 }
 
+// Within a single pass head_key depends on layer type only. Never cache across
+// passes: positions, window mode and the GDN bank can all change on replay.
+void Qwen4::pass_head_keys(int* keys, int n) const {
+    int by_kind[2] = {-1, -1};
+    for (int il = lo_; il < hi_; ++il) {
+        int& key = by_kind[blocks_[(size_t) il].gdn ? 1 : 0];
+        if (key < 0) key = head_key(il, n);
+        keys[il - lo_] = key;
+    }
+}
+
 int Qwen4::head_key(int il, int n) const {
     if (blocks_[(size_t) il].gdn) {
         if (gdn_pp_active_) {

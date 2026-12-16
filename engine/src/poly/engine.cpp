@@ -10642,11 +10642,12 @@ void Engine::run(const int32_t* tokens, int n) {
         mix_u64((uint64_t) (uint32_t) first);
         const bool use_fast_pass = (bubble_mask & 4) && n_hk >= 0 && n_hk <= 64;
         if (use_fast_pass) {
-            for (int i = 0; i < n_hk; ++i) {
-                const int h = head_key(lo_ + i, n);
-                hk_stack[i] = h;
-                mix_u64((uint64_t) (uint32_t) h);
+            if (bubble_mask & 16) {
+                pass_head_keys(hk_stack, n);
+            } else {
+                for (int i = 0; i < n_hk; ++i) hk_stack[i] = head_key(lo_ + i, n);
             }
+            for (int i = 0; i < n_hk; ++i) mix_u64((uint64_t) (uint32_t) hk_stack[i]);
         }
         const auto runs_done = [&] {   // a run of a layer each (a looped core's layers run several times a token)
             for (int at = lo_; at < hi_; at = next_layer(at)) stats_.gpu_experts += layers_[(size_t) at].moe ? n * n_used_ : 0;
