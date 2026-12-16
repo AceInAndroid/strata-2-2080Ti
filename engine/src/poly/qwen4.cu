@@ -13,6 +13,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP)
+#include <cublas_v2.h>
+#endif
 
 #include <algorithm>
 #include <cfloat>
@@ -6145,4 +6148,33 @@ void q4_mul_sigmoid_f16(float* att, const float* qg, void* out_f16, int head_dim
     launched("q4_mul_sigmoid_f16");
 }
 
+#if !defined(STRATA_USE_HIP)
+// Round once at the BF16 boundary used by Strata. SM75 consumes those values
+// as half operands and accumulates in float. Only used for the GR experiments.
+__device__ static half gr_bf_operand(float x) {
+    unsigned u = __float_as_uint(x);
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    return __float2half_rn(__uint_as_float(u));
+}
+__global__ void gr_bf_pack(const unsigned char* w, const float* x, half* dst, int nw, int nx, bool soa) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nw + nx) return;
+    if (i >= nw) { dst[i] = gr_bf_operand(x[i-nw]); return; }
+    const int b = i >> 5;
+    const auto* scale = reinterpret_cast<const half*>(w + (soa ? nw + 2*b : 34*b));
+    const signed char q = static_cast<signed char>(w[soa ? i : 34*b + 2 + (i&31)]);
+    dst[i] = gr_bf_operand(__half2float(*scale) * float(q));
+}
+void q4_gr_bf_project(void* blas, const void* w, bool soa, const float* x, float* y,
+                      void* scratch, int k, int m, int n, void* stream) {
+    half* a = static_cast<half*>(scratch);
+    gr_bf_pack<<<(k*(m+n)+255)/256,256,0,cs(stream)>>>(static_cast<const unsigned char*>(w), x, a, k*m, k*n, soa);
+    launched("gr_bf_pack");
+    const float one=1, zero=0;
+    if (cublasGemmEx(static_cast<cublasHandle_t>(blas),CUBLAS_OP_T,CUBLAS_OP_N,m,n,k,&one,
+                     a,CUDA_R_16F,k,a+k*m,CUDA_R_16F,k,&zero,y,CUDA_R_32F,m,
+                     CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP)!=CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("GR BF projection failed");
+}
+#endif
 }  // namespace strata::poly

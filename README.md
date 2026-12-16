@@ -1,10 +1,46 @@
-# Strata 2 2080 Ti | Shale SM75 dev24b
+# Strata 2 2080 Ti · Shale SM75 dev26i INT8
 
-Experimental Windows build based on [Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982). Tested on an RTX 2080 Ti 22 GB with CUDA 13.2, MSVC 19.44 and Qwen4-35B-A3B GSQ-RCO IQ3_XXS. The upstream README follows below.
+[简体中文](README_ZH.md) · [Per-run CSV](benchmarks/dev26i-sm75.csv) · [Upstream Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
 
-Development baseline `dev24b`: enable expert refill after KV shrink with the settings below (PowerShell, before launching the engine). The test used two slots, the VRAM pool, zero expert swaps and a prompt batch of 1024.
+This Windows fork targets two-slot Qwen4 inference on a single RTX 2080 Ti modified to 22 GB. dev26i refreshes expert slot mappings before MTP CUDA Graph capture and replay so long prompts cannot leave the graph pointing at old slots. The gateway adds per-key concurrency limits, capacity release on cancellation and optional Qwen4 tool guidance.
+
+## Same GPU, previous Strata service vs deployed Shale
+
+| Workload | Strata (tok/s) | Shale (tok/s) | Gain |
+|---|---:|---:|---:|
+| 中文生成 / Chinese decode | 127.5 | 176.2 | **+38.2%** |
+| 英文生成 / English decode | 130.9 | 194.2 | **+48.4%** |
+| 代码生成 / Code decode | 142.1 | 265.1 | **+86.6%** |
+| 约 16K 冷预填充 / Cold prefill (~16K) | 1856.9 | 2778.65 | **+49.6%** |
+
+Code generation saw the largest gain. Median time to first token on cold prompts fell from **8.51 s to 5.68 s**. Both services had two slots. Each measurement used one active request.
+
+- Strata ran on December 15 and Shale on December 16, 2026. The host used a 225 W power limit, Windows, CUDA 13.2, MSVC 19.44 and original ISTA Qwen4-35B-A3B GSQ-RCO IQ3_XXS weights. Strata used IQ4_NL MTP/spec2. Shale used embedded Q4_K MTP and a 131K draft vocabulary. Fan profiles differed between days. These gains cover the full configurations.
+- Message SHA256 hashes matched for all 11 pairs. Temperature was 0, seed 42, thinking off. Chinese and English prompts requested a resumable file service design. The code prompt requested a Python download manager. Each category used three 2,048-token runs. We report median server `predicted_per_second`. Generated code was not executed, so these rates measure throughput only.
+- Both cold runs used 15,733 actual input tokens each with zero cache hits. We report median `prompt_per_second`. Gain equals the ratio of medians minus one. The sample is small and covers one GPU.
+
+## Long context and concurrent clients
+
+| Input tokens | Median prefill (tok/s) | Median first token | Values retrieved | Strict JSON by default |
+|---|---:|---:|---:|---:|
+| 131,072 | 2,421.15 | 54.25 s | 30/30 | 7/10 |
+| 261,632 | 2,093.55 | 125.18 s | 30/30 | 9/10 |
+
+Each length used ten prompts with three retrieval positions each. All four responses with Markdown fences passed on retry with `response_format={"type":"json_object"}` and gateway formatting. Two simultaneous 256K requests took 119.93 and 274.03 seconds to first token. Allow time for queueing.
+
+Three sets of 100 dual-client rounds each returned 190/200 exact IDs. Across 60 cancellations we saw no cross-client ID leakage. Exact replies had first-token P50 of 225–235 ms and P95 of 508–518 ms. Fixed checks scored 16/20 for text and 11/11 for vision. Multi-turn tool calls passed. The 24-hour and 72-hour endurance runs remain outstanding.
+
+## Tested configuration
+
+Set these key PowerShell variables before launch. The test used two slots, 262144 context, 1024-token prompt batches and batched MTP. Supply the runtime and weights separately.
 
 ```powershell
+$env:STRATA_GPU_SAMPLE='0'
+$env:STRATA_SPEC_REJECT='0'
+$env:STRATA_PF_QSA_UNION='0'
+$env:STRATA_PF_I8M_M2A='4'
+$env:STRATA_PF_I8M_K128='61'
+$env:STRATA_PF_GDN_SM75='0'
 $env:SHALE_GR_SPLIT='1'
 $env:SHALE_GR_MASK='3'
 $env:SHALE_SHORT_ROWS='4'
@@ -13,9 +49,15 @@ $env:SHALE_SHORT_PAIR_TAIL='1'
 $env:SHALE_SM75_OUT4='1'
 $env:SHALE_MOE_PAIRS='1'
 $env:SHALE_KV_REFILL='1'
+$env:SHALE_Q4_BATCH_MTP='1'
+$env:SHALE_TOOL_GUIDANCE='1'
 ```
 
-With `SHALE_ADMIT_TRACE=1` and experimental fast prefill disabled, three dual-client runs each returned 190/200 exact ID replies. Median time to first token on exact replies was 220.50 ms after startup, 222.82 ms after two 128K prompts and 234.47 ms on the repeat. Both long prompts returned the expected JSON without fences. No short request exercised co-read. This baseline does not certify 256K, vision, tool calls or sustained production use.
+## Upstream documentation
+
+The original instructions and measurements below use a different model configuration and a 320 W GPU profile. See the tables above for this fork’s results.
+
+---
 
 ## Shale (v0.5)
 

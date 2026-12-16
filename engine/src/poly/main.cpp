@@ -637,7 +637,9 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
-        r.resume = kept.resume(ids);
+        // Diagnostic control: exercise the same reset as an unrelated prompt.
+        const char* reread = std::getenv("SHALE_REREAD_PROMPT");
+        r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) : kept.resume(ids);
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -681,7 +683,10 @@ struct Session {
                                                     text ? engine.max_read() : engine.max_rows(), most});
             const bool scalar = !pictures_any && n <= 128 && co_read.empty() && std::getenv("SHALE_SCALAR_SHORT");
             const char* small = std::getenv("SHALE_SHORT_ROWS");
-            const int cap = small && !pictures_any && n <= 128 && co_read.empty() ? std::atoi(small) : 0;
+            const char* suffix = std::getenv("SHALE_SHORT_SUFFIX");
+            const int suffix_limit = suffix ? std::atoi(suffix) : 0;
+            const bool short_suffix = suffix_limit > 0 && n - r.resume <= std::min(suffix_limit, 512);
+            const int cap = small && !pictures_any && (n <= 128 || short_suffix) && co_read.empty() ? std::atoi(small) : 0;
             const int64_t m = last || scalar ? 1 : cap > 0 ? std::min<int64_t>(room,cap) : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
             if (text && !last && !scalar) {
@@ -878,7 +883,8 @@ struct Session {
             int df2_acc = 0, df2_rounds = 0;
             engine.set_df2_active(use_df2);   // re-arm DFlash2 per request (a breaker pause is this request only)
             int32_t t = pick(engine.logits());   // picked, and not shown yet
-            if (std::getenv("SHALE_PARITY_TRACE") && engine.pos() <= 128) {
+            if ((std::getenv("SHALE_PARITY_TRACE") && engine.pos() <= 128) ||
+                (std::getenv("SHALE_FIRST_PROB") && engine.pos() <= 512)) {
                 const float* scores = engine.logits();
                 std::vector<int> top(10, -1);
                 for (int i = 0; i < engine.n_vocab(); ++i) {
@@ -2142,7 +2148,7 @@ int serve(Session& ss) {
                 ss.co_read.clear();
                 pictures.release_views();
             }
-            if (n <= 128 && std::getenv("SHALE_ADMIT_TRACE")) {
+            if (n <= 512 && std::getenv("SHALE_ADMIT_TRACE")) {
                 std::fprintf(stderr,"shale-admit n=%lld slot=%d co=%zu ahead=%d reused=%lld cached=%d first=%d\n",
                              (long long)n, admit, co_used.size(), (int)ahead, (long long)resume,
                              engine.cached_experts(), (int)first);

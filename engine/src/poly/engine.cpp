@@ -5059,6 +5059,10 @@ void Engine::shared_scratch() {
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
+    if (const char* limit = std::getenv("SHALE_GR_BF_LIMIT")) {
+        const int rows = std::min(1024,std::atoi(limit));
+        if (rows > 128) bf16_max_ = std::max<size_t>(bf16_max_,4096u*(260+rows));
+    }
     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
 }
 
@@ -10684,7 +10688,9 @@ void Engine::run(const int32_t* tokens, int n) {
     static const bool deep = std::getenv("SHALE_DEEP_TRACE") != nullptr;
     const auto trace_rows = [&](int il, int part, const void* data) {
         static const char* path = std::getenv("SHALE_ROWS_FILE");
-        if (!path || pos_ < 0 || pos_ + n > (deep ? 48 : 40)) return;
+        if (!path || pos_ < 0) return;
+        static const char* limit = std::getenv("SHALE_ROWS_LIMIT");
+        if (pos_ + n > (limit ? std::min(512, std::atoi(limit)) : (deep ? 48 : 40))) return;
         static FILE* file = std::fopen(path,"wb");
         if (!file) throw std::runtime_error("cannot open diagnostic rows");
         const int width = part >= 3 ? n_used_ : part == 2 ? n_embd_ * streams() : n_embd_;
@@ -10708,6 +10714,10 @@ void Engine::run(const int32_t* tokens, int n) {
                 pending.active = false;
             }
             moe_rows(L, il, n);
+            if (deep && std::getenv("SHALE_ROWS_LIMIT")) {
+                trace_rows(il,3,d_ids_);
+                trace_rows(il,4,d_wts_);
+            }
         } else if (!on_card(il, n, (size_t) n - 1)) {
             struct Picks {
                 const int32_t*& ids;
@@ -12675,7 +12685,10 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
             ~PosGuard() { p = saved; }
         } pg{pos_, pos_};
         pos_ = pg.saved + i;
-        if (layer_fixed_for_whole(n_layer_, 1)) {
+        // cover() can remap experts after a long admission. Publish the slot
+        // table before both capture and replay. draft_step_picks() may otherwise
+        // synchronize the stream inside capture or replay stale addresses.
+        if (layer_fixed_for_whole(n_layer_, 1) && card_moe(1)) {
             use_mtp_graph = true;
             mtp_key = {INT_MIN + 1, i == 0 ? 0 : 1, head_key(n_layer_, 1), spec_active ? 1 : 0};
         }

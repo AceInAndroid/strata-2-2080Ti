@@ -1146,6 +1146,7 @@ void Qwen4::on_after_whole_pass() {
 }
 
 // ---- Fused Gated Residual ----
+void q4_gr_bf_project(void*, const void*, bool, const float*, float*, void*, int, int, int, void*);
 
 bool gemm_f16w_f16tc_sm75(void* blas, const void* w_f16_buf, const float* x_f32, float* y_f32,
                           void* x_f16_buf, bool x_cached, int n_in, int n_out, int rows,
@@ -1162,8 +1163,39 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 
 #if !defined(STRATA_GPU_METAL)
     bool down_done = false;
+#if !defined(STRATA_USE_HIP)
+    static const int bf_limit = [] {
+        const char* v = std::getenv("SHALE_GR_BF_LIMIT");
+        return v ? std::min(1024,std::atoi(v)) : 0;
+    }();
+    if (n > 128 && n <= bf_limit && !recording_ && !first_i8m && !xn_is_f16 && !need_mixed_i8m &&
+        !skip_mixed_f32 && w.down_inject.p && w.up.p && blas_ && wf_) {
+        auto fits = [&](const Dev& d) {
+            return d.type == 8 && (d.soa == 0 || d.soa == 2) && d.scale == 1.f &&
+                   (size_t)d.n_in*(d.n_out+n)*sizeof(uint16_t)<=bf16_max_*sizeof(float);
+        };
+        if (fits(w.down_inject) && fits(w.up)) {
+            static const bool logged=(std::fprintf(stderr,"GR BF operands n=%d\n",n),true);
+            (void)logged;
+            clear_xh_f16();
+            auto project = [&](const Dev& d, float* x, float* y) {
+                q4_gr_bf_project(blas_,d.p,d.soa==2,x,y,wf_,d.n_in,d.n_out,n,st_);
+            };
+            project(w.down_inject,gr_xn_,gr_lo_inj_);
+            q4_gr_split_silu_quant(gr_lo_inj_,gr_lo_,nullptr,out_inj,hc_lr_,hc_,n,st_,nullptr);
+            project(w.up,gr_lo_,gr_gate_);
+            if (out_mixed == xn_) clear_mq_i8m();
+            q4_gr_gate_mean_quant(gr_xn_,gr_gate_,out_mixed,out_xq,n_embd_,hc_,n,st_,nullptr,false);
+            return;
+        }
+    }
+#endif
     static const bool split_short = std::getenv("SHALE_GR_SPLIT") != nullptr;
-    const bool split = split_short && n > 1 && n <= 128 && w.down_inject.p &&
+    static const int split_limit = [] {
+        const char* v = std::getenv("SHALE_GR_SPLIT_LIMIT");
+        return v ? std::max(128, std::min(512, std::atoi(v))) : 128;
+    }();
+    const bool split = split_short && n > 1 && n <= split_limit && w.down_inject.p &&
                        w.down_inject.type == 8 && w.up.type == 8 && !first_i8m && !xn_is_f16;
     if (split) {
         static const int reuse_q8 = [] {
@@ -1831,6 +1863,17 @@ void Qwen4::gdn(Block& B, int n) {
 #endif
     float* proj = proj_;
     float* z = z_;
+    static const bool small_proj = [] {
+        const char* v = std::getenv("SHALE_GDN_SMALL_PROJ");
+        return v && std::atoi(v) == 1;
+    }();
+    const bool use_small = small_proj && !rows_of_ && !recording_ && n >= 16 && n <= 512 &&
+                           !want_qkv_gate_f16 && !(pf_m6_opt_mask() & 4) && !(pf_m13_opt_mask() & 1);
+    auto project = [&](const Dev& weight, float* dst) {
+        if (!use_small) return lin(weight, xn_, dst, n, xq_);
+        for (int i=0; i<n; i+=4)
+            lin(weight, xn_+i*n_embd_, dst+i*weight.n_out, std::min(n-i,4), nullptr);
+    };
     if (B.wqkv_gate.p) {
         if (want_qkv_gate_f16 && try_lin_fp16tc(B.wqkv_gate, xn_, qkv_gate_, n, true)) {
             qkv_gate_is_f16 = true;
@@ -1839,7 +1882,7 @@ void Qwen4::gdn(Block& B, int n) {
             qkv_gate_stride = conv_dim_ + d_inner_;
         } else {
             if (n >= kStageRows && (pf_m6_opt_mask() & 4)) lin_xn_prompt(B.wqkv_gate, qkv_gate_, n);
-            else lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+            else project(B.wqkv_gate, qkv_gate_);
             if (n == 1) {
                 proj = qkv_gate_;
                 z = qkv_gate_ + conv_dim_;
@@ -1863,7 +1906,7 @@ void Qwen4::gdn(Block& B, int n) {
     float* alpha = alpha_;
     float* beta = beta_;
     if (B.beta_alpha.p) {
-        lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+        project(B.beta_alpha, beta_alpha_);
         // CRITICAL: ssm_beta_alpha.weight stores beta FIRST [0..v_heads-1], alpha SECOND [v_heads..2*v_heads-1]!
         if (n == 1) {
             beta = beta_alpha_;
@@ -3336,7 +3379,9 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const auto tap = [&](int part, const float* v, int width) {
         static const char* path = std::getenv("SHALE_HEAD_FILE");
         static const bool deep = std::getenv("SHALE_DEEP_TRACE") != nullptr;
-        if (!path || (!deep && il != 0) || pos_ + n > (deep ? 48 : 40) || recording_ || opt_.graphs) return;
+        static const char* limit = std::getenv("SHALE_ROWS_LIMIT");
+        if (!path || (!deep && il != 0) || recording_ || opt_.graphs) return;
+        if (pos_ + n > (limit ? std::min(512, std::atoi(limit)) : (deep ? 48 : 40))) return;
         static FILE* file = std::fopen(path,"wb");
         if (!file) throw std::runtime_error("cannot open head trace");
         std::vector<float> host((size_t)n*width);
@@ -3429,6 +3474,12 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     else gr_read(B.hc_attn, r_, xn_, eff_xq, gr_inj_attn_, n, false, skip_attn_f32);
     dbg("attn_in", il, xn_, n_embd_);
     tap(1,xn_,n_embd_);
+    if (il == 0 && !opt_.graphs && std::getenv("SHALE_ROWS_LIMIT") && B.hc_attn.down_inject.p) {
+        tap(11,gr_xn_,hc_dim_);
+        tap(12,gr_lo_inj_,hc_lr_+hc_);
+        tap(13,gr_lo_,hc_lr_);
+        tap(14,gr_gate_,hc_dim_);
+    }
     bool can_ao_f16 = false;
 #if !defined(STRATA_GPU_METAL)
     if (!opt_.dump && !rows_of_ && !recording_ && n >= 256 && (pf_m15_opt_mask() & 4) &&
@@ -3458,6 +3509,11 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (!ao_f16) dbg("attn", il, ao_, n_embd_);
     static const bool deep = std::getenv("SHALE_DEEP_TRACE") != nullptr;
     if (!ao_f16) tap(deep && !B.gdn ? 9 : 2,ao_,n_embd_);
+    if (il == 0 && !opt_.graphs && std::getenv("SHALE_ROWS_LIMIT") && B.gdn && B.wqkv_gate.p && B.beta_alpha.p) {
+        tap(15,qkv_gate_,conv_dim_+d_inner_);
+        tap(16,beta_alpha_,2*v_heads_);
+        tap(17,gated_,d_inner_);
+    }
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, eff_xq, gr_inj_ffn_, n, true, false, ao_f16);
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);

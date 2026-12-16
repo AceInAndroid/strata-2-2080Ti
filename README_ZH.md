@@ -1,3 +1,64 @@
+# Strata 2 2080 Ti · Shale SM75 dev26i INT8
+
+[English](README.md) · [逐轮实测 CSV](benchmarks/dev26i-sm75.csv) · [上游 Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
+
+这个 Windows 分支针对单张改装 22 GB RTX 2080 Ti 优化 Qwen4 双槽推理。dev26i 在 MTP CUDA Graph 捕获和重放前刷新专家槽位表，避免长输入重映射后继续使用旧地址。网关增加按密钥限制并发、取消后释放容量和可选的 Qwen4 工具提示。
+
+## 与原 Strata 服务的同机对照
+
+| 任务 | Strata (tok/s) | Shale (tok/s) | 提升 |
+|---|---:|---:|---:|
+| 中文生成 / Chinese decode | 127.5 | 176.2 | **+38.2%** |
+| 英文生成 / English decode | 130.9 | 194.2 | **+48.4%** |
+| 代码生成 / Code decode | 142.1 | 265.1 | **+86.6%** |
+| 约 16K 冷预填充 / Cold prefill (~16K) | 1856.9 | 2778.65 | **+49.6%** |
+
+代码生成提速最大。冷预填充的首字时间中位数从 **8.51 秒降至 5.68 秒**。两套服务都配置双槽，表中每次只发一个请求。
+
+- 2026 年 12 月 15 日测 Strata，16 日测上线后的 Shale。单卡 225 W，Windows，CUDA 13.2，MSVC 19.44，原版 ISTA Qwen4-35B-A3B GSQ-RCO IQ3_XXS。Strata 使用 IQ4_NL MTP/spec2，Shale 使用内嵌 Q4_K MTP 和 131K 草稿词表。两天的风扇策略也不同，增益包含整套配置的影响。
+- 11 对消息的 SHA256 全部匹配。温度 0，seed 42，关闭思考。中文和英文任务为可断点续传文件服务设计，代码任务为 Python 下载管理器。每类 3 次，每次生成 2048 token。速度按服务端 `predicted_per_second` 取中位数。代码未执行，速度不代表任务成功率。
+- 冷读两次，每次实际输入 15,733 token，缓存命中 0，按 `prompt_per_second` 取中位数。提升按两组中位数之比减一计算。样本较少，未测其他显卡。
+
+## 长上下文与多用户
+
+| 输入长度 | 冷读中位数 (tok/s) | 首字中位数 | 检索值正确 | 普通输出严格 JSON |
+|---|---:|---:|---:|---:|
+| 131,072 | 2,421.15 | 54.25 秒 | 30/30 | 7/10 |
+| 261,632 | 2,093.55 | 125.18 秒 | 30/30 | 9/10 |
+
+每档 10 组，每组检索三个位置。四条额外带 Markdown 围栏的样本用 `response_format={"type":"json_object"}` 重测均通过，网关参与格式处理。两个 256K 请求同时提交时首字分别为 119.93 和 274.03 秒，需预留排队时间。
+
+三批双用户测试每批 100 轮，均精确返回 190/200 个编号，共取消 60 次，未观察到串答。精确回答的首字 P50 为 225–235 ms，P95 为 508–518 ms。固定文本 16/20，视觉 11/11，多轮工具调用通过。尚未完成 24/72 小时连续验收。
+
+## 测试配置
+
+以下为启动前的关键 PowerShell 环境变量。使用双槽、262144 上下文、1024 分块及批量 MTP。权重和运行环境需另备。
+
+```powershell
+$env:STRATA_GPU_SAMPLE='0'
+$env:STRATA_SPEC_REJECT='0'
+$env:STRATA_PF_QSA_UNION='0'
+$env:STRATA_PF_I8M_M2A='4'
+$env:STRATA_PF_I8M_K128='61'
+$env:STRATA_PF_GDN_SM75='0'
+$env:SHALE_GR_SPLIT='1'
+$env:SHALE_GR_MASK='3'
+$env:SHALE_SHORT_ROWS='4'
+$env:SHALE_SM75_QKV4='1'
+$env:SHALE_SHORT_PAIR_TAIL='1'
+$env:SHALE_SM75_OUT4='1'
+$env:SHALE_MOE_PAIRS='1'
+$env:SHALE_KV_REFILL='1'
+$env:SHALE_Q4_BATCH_MTP='1'
+$env:SHALE_TOOL_GUIDANCE='1'
+```
+
+## 上游原文
+
+以下为上游项目的使用说明和独立测试。其 320 W 显卡和模型配置与上表不同。
+
+---
+
 # Shale（页岩引擎 · v0.5）
 
 **专为老旧与高性价比 NVIDIA GPU 打造的极限大模型推理引擎，将 NVIDIA Turing (`sm_75`) 架构硅片算力压榨至寄存器与 SASS 指令级。**
