@@ -24,3 +24,19 @@ Start a fresh process per arm. Submit a different 16384-token retrieval prompt i
 短请求首字中位数下降 57.5%，长文首字中位数增加 88 ms。仅覆盖同一到达时机的三组 16K 样本，尚未在 128K 或 256K 复验该改动。
 
 Median short TTFT fell 57.5% while median long TTFT rose 88 ms. This covers three pairs at one arrival offset per arm. It does not establish tail latency or performance at 128K or 256K.
+
+## dev29b / dev29c · 快速让行 / Faster yielding
+
+设置 `SHALE_PREFILL_POLL=1` 和 `SHALE_FAST_YIELD=1`。网关在首字前每 25 ms 检查等待请求，收到首个 token 后恢复 500 ms。dev29c 在长文前缀已成功复制到预留槽位且长度一致后，跳过重复的主机缓存保存。该功能默认关闭。
+
+Set both flags above in the gateway and engine environment. The opt-in gateway polls for waiting clients every 25 ms before decode (dev29b). With two slots, dev29c also drops the duplicate conversation metadata after copying the complete yielded prefix to the reserved slot. This trades a redundant host cache entry for shorter handoff time. A discarded slot may require a fresh read.
+
+| Input | Arrival delay | dev29b short TTFT | dev29c short TTFT | dev29c prefix reused | dev29c long TTFT |
+|---|---:|---:|---:|---:|---:|
+| 16384 (3 pairs, median) | 0.8 s | 598 ms | 589 ms | 3072 | 6.236 s |
+| 131072 (1 pair) | 9 s | 612 ms | 610 ms | 25600 | 53.609 s |
+| 261632 (1 pair) | 28 s | 1091 ms | 544 ms | 73728 | 122.438 s |
+
+两个版本各 5 组长文均返回正确的严格 JSON，短请求全部精确命中。256K 两次让行位置相差 1024 token，单次结果无法独立量化缓存改动的贡献。500 ms 目标尚未稳定达到。dev29c 的 256K 回收解除 3308 MiB 映射，后续两条短请求准入时仅有 8144 个专家，之后补回 2352 个。
+
+All ten pairs passed strict retrieval and exact short answers. At 256K the two runs yielded at 74752 and 73728 tokens respectively, so the timing difference cannot be attributed solely to skipping the host copy. The 500 ms target remains unmet. After dev29c unmapped 3308 MiB, the next two requests started with 8144 cached experts (705 and 646 ms TTFT). The refill then restored all 10496. Gateway yield and admission tests passed (26 tests).

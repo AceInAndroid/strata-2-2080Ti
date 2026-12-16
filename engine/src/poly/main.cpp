@@ -2236,6 +2236,12 @@ int serve(Session& ss) {
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
+                // The reserved slot now owns the full prefix. Avoid parking a second
+                // copy on the host when the short request takes sequence zero.
+                const char* fast = std::getenv("SHALE_FAST_YIELD");
+                if (slots.size() == 2 && fast && std::strcmp(fast, "1") == 0 &&
+                    (int64_t) slots[(size_t) gives_to].held.size() == r.gave_way)
+                    ss.kept.drop();
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
             }
         } catch (const std::exception& e) {

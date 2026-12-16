@@ -1813,7 +1813,7 @@ class StrataEngine:
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
-        quiet for half a second: between two PP lines of a read whose chunks take longer than that.
+        quiet for the polling interval (default 500 ms) between progress lines.
 
         `want_lp`: a batch admission's token is the only one this reader ever sees with an `LP` line after it (a
         slot's `BT` lines carry none), so a request asking for logprobs there is a `max_tokens` 1 one: read the
@@ -1822,6 +1822,11 @@ class StrataEngine:
         beat = time.monotonic()
         heard = beat
         cur_phase = phase
+        # Poll sooner for a waiting short prompt only until the first token.
+        # Decode, stall detection and HTTP heartbeat keep their own timeouts.
+        poll_s = 0.5
+        if on_quiet is not None and os.getenv("SHALE_FAST_YIELD") == "1":
+            poll_s = 0.025
         stall_state: dict = {}
         held = NO_LINE                               # a line read while looking for a token's LP line
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
@@ -1836,7 +1841,7 @@ class StrataEngine:
                 try:
                     # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                     # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                    line = lines_q.get(timeout=0.5)
+                    line = lines_q.get(timeout=0.5 if cur_phase == "decode" else poll_s)
                 except queue.Empty:
                     if cancel.is_set() and not stopped:
                         send_stop()
