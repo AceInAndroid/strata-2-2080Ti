@@ -2238,7 +2238,7 @@ int64_t Engine::kv_ahead() const {
 #endif
 }
 
-size_t Engine::release_idle_kv(int slot) {
+size_t Engine::release_idle_kv(int slot, int64_t drop_rows) {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     (void) slot;
     return 0;
@@ -2247,7 +2247,7 @@ size_t Engine::release_idle_kv(int slot) {
     if (!vmm_ || !opt_.kv_grow || opt_.kv_resident || next_ || split_ || !step_seqs_.empty() ||
         win_ || bound_ != 0 || slot <= 0 || slot >= sequences()) return 0;
     Seq& q = seqs_[(size_t) slot];
-    const int64_t floor = kv_rows_for(1);
+    const int64_t floor = std::max(kv_rows_for(1), drop_rows > 0 ? q.kv_rows - drop_rows : int64_t(0));
     if (q.twin_k.base || q.twin_v.base || q.kv.empty() || q.kv_rows <= floor) return 0;
     // Only discard an inactive sequence. Keep virtual addresses stable for recorded graphs.
     OnCard here(device_, split_);
@@ -2267,18 +2267,18 @@ size_t Engine::release_idle_kv(int slot) {
 #endif
 }
 
-size_t Engine::trim_kv(int64_t end) {
+size_t Engine::trim_kv(int64_t end, int64_t drop_rows) {
     size_t freed = 0;
-    for (Engine* e = this; e; e = e->next_.get()) freed += e->trim_card_kv(end);
+    for (Engine* e = this; e; e = e->next_.get()) freed += e->trim_card_kv(end, drop_rows);
     return freed;
 }
 
 // A card that holds every expert keeps the whole context's rows (load()): nothing would take what they give back.
-size_t Engine::trim_card_kv(int64_t end) {
+size_t Engine::trim_card_kv(int64_t end, int64_t drop_rows) {
     const int64_t before = kv_reach_;
     kv_reach_ = end;
     if (kv_.empty() || !exp_ || all_cached()) return 0;
-    const int64_t rows = kv_rows_for(std::max(end, before));
+    const int64_t rows = std::max(kv_rows_for(std::max(end, before)), drop_rows > 0 ? kv_rows_ - drop_rows : int64_t(0));
     if (rows >= kv_rows_) return 0;
     OnCard here(device_, split_);
     ck(cudaDeviceSynchronize(), "the attention cache");

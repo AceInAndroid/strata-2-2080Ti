@@ -572,6 +572,8 @@ struct Session {
         const char* policy = std::getenv("SHALE_REFILL_POLICY");
         return policy && (!std::strcmp(policy, "slice") || !std::strcmp(policy, "defer"));
     }
+    bool hold_trim = false;
+    int64_t trim_step = 0;
     size_t refill_pending = 0; // trigger only; recompute the available budget on every idle pass
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
@@ -674,7 +676,7 @@ struct Session {
         r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) : kept.resume(ids);
         const bool trace_cache = std::getenv("SHALE_POLL_TRACE") != nullptr;
         const auto trim_start = trace_cache ? Clock::now() : Clock::time_point{};
-        if (const size_t freed = engine.trim_kv(n)) {
+        if (const size_t freed = hold_trim && !trim_step ? 0 : engine.trim_kv(n, trim_step)) {
             if (staged_refill()) refill_pending = engine.needs_idle_refill() ? freed : 0;
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -1592,17 +1594,25 @@ int serve(Session& ss) {
     const bool idle_kv = idle_env && std::strcmp(idle_env, "1") == 0;
     const char* refill_env = std::getenv("SHALE_IDLE_REFILL");
     const bool idle_refill = idle_kv && slots.size() == 2 && refill_env && std::strcmp(refill_env, "1") == 0;
-    const auto reclaim_completed = [&] {
+    const char* burst_env = std::getenv("SHALE_KV_BURST");
+    const bool burst = idle_refill && burst_env && std::strcmp(burst_env, "1") == 0;
+    int burst_left = 0;
+    // After a partial release the old prefix must never be offered for reuse.
+    // Only continue draining an empty slot. New slot data supersedes this flag.
+    std::vector<bool> draining(slots.size(), false);
+    const auto reclaim_completed = [&](int64_t drop_rows = 0) {
         size_t total = 0;
         for (size_t b = 0; b < slots.size(); ++b) {
             Slot& old = slots[b];
-            if (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192) continue;
+            if (old.active || !old.first.empty() || !old.held.empty()) draining[b] = false;
+            if (!draining[b] && (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192)) continue;
             const auto tokens = old.held.size();
             const bool trace = std::getenv("SHALE_POLL_TRACE") != nullptr;
             const auto start = trace ? Clock::now() : Clock::time_point{};
-            const size_t bytes = engine.release_idle_kv(int(b) + 1);
+            const size_t bytes = engine.release_idle_kv(int(b) + 1, drop_rows);
             if (trace) std::fprintf(stderr, "shale-unmap slot=%zu ms=%.2f\n", b, ms_since(start));
             if (!bytes) continue;
+            draining[b] = drop_rows > 0;
             total += bytes;
             old = Slot{};
             std::fprintf(stderr, "shale-idle-kv slot=%zu tokens=%zu unmapped=%zu\n", b, tokens, bytes);
@@ -1837,7 +1847,16 @@ int serve(Session& ss) {
                 // The worker is idle. Leave sequence zero and pending reads intact.
                 if (idle_refill && co_pending.empty() && engine.needs_idle_refill()) {
                     const auto start = Clock::now();
-                    const size_t freed = std::max(reclaim_completed(), ss.refill_pending);
+                    size_t trimmed = 0;
+                    if (ss.hold_trim) {
+                        engine.bind(0);
+                        const int64_t reach = std::max<int64_t>(engine.pos(), ss.kept.seq().size());
+                        if (reach <= 512) trimmed = engine.trim_kv(std::max<int64_t>(reach, 1));
+                        ss.hold_trim = false;
+                        ss.trim_step = 0;
+                        burst_left = 0;
+                    }
+                    const size_t freed = std::max({trimmed, reclaim_completed(), ss.refill_pending});
                     ss.refill_pending = 0;
                     if (freed) {
                         const int before = engine.cached_experts();
@@ -2212,7 +2231,19 @@ int serve(Session& ss) {
                 from_slot(ids);
                 // Retain the matching prefix in sequence zero. A yielded prompt
                 // or co-read has no completed output and must never be evicted.
-                if (idle_kv && slots.size() == 2) reclaim_completed();
+                // Keep both allocations through a bounded burst. The first short read
+                // still updates kv_reach_, so a later idle trim can release the tail.
+                if (burst && n >= 8192) burst_left = 12;
+                const bool tiny = burst && burst_left > 0 && n <= 128 && max_new <= 32 &&
+                                  pictures.at.empty() && !writing() && co_set.empty() && engine.needs_idle_refill();
+                ss.hold_trim = tiny && burst_left < 12;
+                // Leave the first pair alone, then reclaim at most 32K rows per sequence.
+                ss.trim_step = tiny && burst_left <= 10 ? 32768 : 0;
+                if (ss.trim_step) reclaim_completed(ss.trim_step);
+                if (tiny) --burst_left;
+                else if (n < 8192) burst_left = 0;
+                if (idle_kv && slots.size() == 2 && !tiny) reclaim_completed();
+                if (trace_poll && tiny) std::fprintf(stderr, "shale-burst left=%d hold=%d\n", burst_left, int(ss.hold_trim));
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).

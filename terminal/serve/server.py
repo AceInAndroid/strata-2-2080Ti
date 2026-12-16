@@ -2233,6 +2233,10 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        # Short SM75 prompts rely on the row grouping of the single-sequence reader.
+        isolate = os.environ.get('SHALE_ISOLATE_SHORT') == '1'
+        if isolate and len(lead_prompt) <= 128:
+            return
         co_n = self._co_n()
         picked = []
         total = len(lead_prompt)
@@ -2255,6 +2259,8 @@ class StrataEngine:
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
                 if prompt is None or rq is None or rq is cancel or getattr(rq, "_strata_preslot", None) is not None:
+                    continue
+                if isolate and len(prompt) <= 128:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
@@ -2389,6 +2395,10 @@ class StrataEngine:
         prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
         if prompt_bytes is not None:
             cancel._strata_prompt_bytes = prompt_bytes
+        trace_gate = os.environ.get('SHALE_GATE_TRACE') == '1'
+        entered = time.perf_counter() if trace_gate else 0
+        short_turn = (os.environ.get('SHALE_SHORT_TURN') == '1' and not embeddings and
+                      len(prompt) <= 128 and left <= 32 and len(self.slot_busy) == 2)
         ok = yield from self._take_control(cancel, len(prompt), new=True,
                                            prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
         if not ok:
@@ -2397,6 +2407,7 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
+        acquired = time.perf_counter() if trace_gate else 0
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         pre = getattr(cancel, "_strata_preslot", None)
@@ -2418,6 +2429,9 @@ class StrataEngine:
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
                 tool_slot = getattr(cancel, '_shale_tool_slot', False)
+                if trace_gate:
+                    print(f'[shale-gate] n={len(prompt)} wait_ms={(acquired-entered)*1000:.2f} '
+                          f'elapsed_ms={(time.perf_counter()-entered)*1000:.2f} alone={int(alone)}', flush=True)
                 if alone and not tool_slot and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2435,6 +2449,9 @@ class StrataEngine:
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
+                        # Avoid a second admission for a nearly complete short reply.
+                        if short_turn and len(out) + len(pending) < 8:
+                            return False
                         with self.slot_cv:
                             return self.waiting > 0
 

@@ -552,9 +552,9 @@ public:
     /// attention caches give back the rows past `end` that the request before did not reach either.  One long
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
-    size_t trim_kv(int64_t end);
+    size_t trim_kv(int64_t end, int64_t drop_rows = 0);
     // Caller has already offered this completed slot for prefix reuse.
-    size_t release_idle_kv(int slot);
+    size_t release_idle_kv(int slot, int64_t drop_rows = 0);
     bool needs_idle_refill() const;
     void refill_from_pool(size_t freed, bool foreground = false);
     void save_profile() const;
@@ -1163,7 +1163,7 @@ protected:
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true);
-    size_t trim_card_kv(int64_t end);
+    size_t trim_card_kv(int64_t end, int64_t drop_rows = 0);
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
