@@ -12099,6 +12099,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     lock_settle();
     if (n_swap_ > 0) follow(0);
     if (groups) return read_groups(marks, n_marks, turn, n);
+    // One layer may visit multiple calls before any reaches its next head.
+    // Only residual rows are preserved across visits, never shared FFN scratch.
+    InReadGuard layer_major_guard(layer_major_read_);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;

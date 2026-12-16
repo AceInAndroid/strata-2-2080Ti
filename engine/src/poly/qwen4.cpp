@@ -3583,7 +3583,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         // head reads r_, defer the residual write into that head's gr_read_after_write so its norm kernel
         // performs the write in registers (bitwise: q4_gr_norm_kernel<WRITE_PREV> does r = fmaf(fo, gw, r)
         // exactly as q4_gr_write does), saving one launch and one r_ round-trip per layer.
-        const bool can_defer = !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
+        const bool can_defer = !layer_major_read_ && !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
                                !(df2_ && df2_active_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
                                  df2_tap_slot_[(size_t) il] >= 0);
         if (can_defer) {
