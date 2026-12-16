@@ -1,4 +1,7 @@
-# Strata 2 2080 Ti · Shale SM75 dev26i INT8
+# 面向 RTX 2080 Ti 22GB 的长期维护版 Qwen4 推理引擎
+
+本项目长期维护 Windows 单卡双槽服务。推理正确性、模型兼容性、多用户调度、MTP 和 KV 管理以 Strata 为参考。SM75 内核、投机解码、CUDA Graph 与长上下文加速从 Shale 选择性移植。本分支负责双槽可靠性、专家布局一致性、视觉、API 兼容和服务恢复。正式版为 dev26i INT8。[上游评估及实测](benchmarks/strata-v0232.md)。
+
 
 [English](README.md) · [逐轮实测 CSV](benchmarks/dev26i-sm75.csv) · [上游 Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
 

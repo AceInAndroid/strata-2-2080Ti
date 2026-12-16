@@ -1174,6 +1174,14 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
 // the others a token each at a time (Engine::step()).  Its prompt is read in sequence 0, which the conversation
 // cache knows, and copied over.
 struct Slot {
+    // Count verified rows only. A proposal clipped by the row limit is never offered.
+    long long offered = 0, accepted = 0;
+    void done(size_t index, const char* reason, double ms) const {
+        if (offered)
+            std::printf("BDONE %zu %lld %s %.1f drafts=%lld:%lld\n", index, produced, reason, ms, offered, accepted);
+        else
+            std::printf("BDONE %zu %lld %s %.1f\n", index, produced, reason, ms);
+    }
     bool active = false, stop = false;
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
@@ -1602,7 +1610,7 @@ int serve(Session& ss) {
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
             for (size_t b : which) {
                 Slot& sl = slots[b];
-                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                sl.done(b, "length", ms_since(sl.t0));
                 sl.active = false;
             }
             std::fflush(stdout);
@@ -1647,6 +1655,10 @@ int serve(Session& ss) {
         });
         for (size_t i = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
+            if (guessing && guess[i] >= 0) {
+                ++sl.offered;
+                if (picked[2 * i + 1] >= 0) ++sl.accepted;
+            }
             // a token for the slot: false when its answer ends with it
             const auto emit = [&](int32_t t) {
                 ++sl.produced;
@@ -1654,7 +1666,7 @@ int serve(Session& ss) {
                 const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
-                    std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
+                    sl.done(which[i], fin, ms_since(sl.t0));
                     if (std::getenv("SHALE_PARITY_TRACE"))
                         std::fprintf(stderr, "parity-end slot=%zu tokens=%lld reason=%s\n", which[i], sl.produced, fin);
                     sl.active = false;

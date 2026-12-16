@@ -1,4 +1,7 @@
-# Strata 2 2080 Ti · Shale SM75 dev26i INT8
+# Qwen4 inference for RTX 2080 Ti 22 GB
+
+A long-term Windows maintenance branch for the 22 GB RTX 2080 Ti. We use Strata as the reference for inference correctness, model compatibility, scheduling, MTP and KV management. From Shale we adopt SM75 kernels, speculative decoding, CUDA Graphs and long-context optimizations. This fork maintains two-slot reliability, expert layout consistency, vision, API compatibility and service recovery. Stable service: dev26i INT8. [Development evidence and upstream policy](benchmarks/strata-v0232.md).
+
 
 [简体中文](README_ZH.md) · [Per-run CSV](benchmarks/dev26i-sm75.csv) · [Upstream Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
 
