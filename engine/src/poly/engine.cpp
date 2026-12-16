@@ -2289,14 +2289,22 @@ size_t Engine::trim_card_kv(int64_t end) {
         freed += had - k.mapped;
     }
     kv_rows_ = rows;
+    refill_from_pool(freed);
+    return freed;
+}
+
+bool Engine::needs_idle_refill() const {
+    const char* v = std::getenv("SHALE_KV_REFILL");
+    return v && std::atoi(v) == 1 && exp_ && !all_cached() && pool_on_ && pool_claimed_ &&
+           vmm_ && !split_ && opt_.batch == 2 && n_swap_ == 0 && expert_cap_ < 0 &&
+           !freeze_experts_ && decode_graph_sm75();
+}
+
+void Engine::refill_from_pool(size_t freed) {
     // Reuse already committed pool pages at the request boundary. The normal
     // growth policy measures external headroom, not pages just returned by KV.
-    static const bool refill = [] {
-        const char* v = std::getenv("SHALE_KV_REFILL");
-        return v && std::atoi(v) == 1;
-    }();
-    if (refill && freed && pool_on_ && pool_claimed_ && vmm_ && !split_ &&
-        opt_.batch == 2 && n_swap_ == 0 && expert_cap_ < 0 && !freeze_experts_ && decode_graph_sm75()) {
+    if (freed && needs_idle_refill()) {
+        OnCard here(device_, split_);
         const size_t have = vpool_bytes(), slack = 2 * kv_step_bytes();
         const size_t bytes = have > slack ? (have - slack) / kArenaPiece * kArenaPiece : 0;
         if (bytes && evaluate_vram_budget(vram_budget_config(), query_vram_snapshot(0, true)).action !=
@@ -2306,7 +2314,6 @@ size_t Engine::trim_card_kv(int64_t end) {
                          freed, have, bytes, added, cached_experts());
         }
     }
-    return freed;
 }
 
 // Every expert on its way into the cache arrives and takes its slot.

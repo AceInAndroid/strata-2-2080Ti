@@ -555,6 +555,8 @@ public:
     size_t trim_kv(int64_t end);
     // Caller has already offered this completed slot for prefix reuse.
     size_t release_idle_kv(int slot);
+    bool needs_idle_refill() const;
+    void refill_from_pool(size_t freed);
     void save_profile() const;
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).

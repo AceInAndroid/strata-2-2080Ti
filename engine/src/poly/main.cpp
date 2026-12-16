@@ -659,6 +659,8 @@ struct Session {
         // Diagnostic control: exercise the same reset as an unrelated prompt.
         const char* reread = std::getenv("SHALE_REREAD_PROMPT");
         r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) : kept.resume(ids);
+        const bool trace_cache = std::getenv("SHALE_POLL_TRACE") != nullptr;
+        const auto trim_start = trace_cache ? Clock::now() : Clock::time_point{};
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -666,6 +668,8 @@ struct Session {
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
+        if (trace_cache) std::fprintf(stderr, "shale-ready-kv n=%lld resume=%lld cached=%d trim_ms=%.2f\n",
+                                      (long long) n, (long long) r.resume, engine.cached_experts(), ms_since(trim_start));
         kept.turn_at(turn_at);
         asked += n;
         reused += r.resume;
@@ -1572,6 +1576,22 @@ int serve(Session& ss) {
     const bool skip_both = mode && std::strcmp(mode, "off") == 0;
     const char* idle_env = std::getenv("SHALE_IDLE_KV");
     const bool idle_kv = idle_env && std::strcmp(idle_env, "1") == 0;
+    const char* refill_env = std::getenv("SHALE_IDLE_REFILL");
+    const bool idle_refill = idle_kv && slots.size() == 2 && refill_env && std::strcmp(refill_env, "1") == 0;
+    const auto reclaim_completed = [&] {
+        size_t total = 0;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            Slot& old = slots[b];
+            if (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192) continue;
+            const auto tokens = old.held.size();
+            const size_t bytes = engine.release_idle_kv(int(b) + 1);
+            if (!bytes) continue;
+            total += bytes;
+            old = Slot{};
+            std::fprintf(stderr, "shale-idle-kv slot=%zu tokens=%zu unmapped=%zu\n", b, tokens, bytes);
+        }
+        return total;
+    };
     const auto step = [&] {
         seqs.clear();
         feed.clear();
@@ -1797,6 +1817,16 @@ int serve(Session& ss) {
         std::string line;
         if (!writing()) {
             if (!lines.pop_for(line, 250.0)) {
+                // The worker is idle. Leave sequence zero and pending reads intact.
+                if (idle_refill && co_pending.empty() && engine.needs_idle_refill()) {
+                    const auto start = Clock::now();
+                    const size_t freed = reclaim_completed();
+                    if (freed) {
+                        engine.refill_from_pool(freed);
+                        std::fprintf(stderr, "shale-idle-refill cached=%d ms=%.2f\n",
+                                     engine.cached_experts(), ms_since(start));
+                    }
+                }
                 ss.maybe_shrink_host_ram(false);
                 continue;
             }
@@ -2161,17 +2191,7 @@ int serve(Session& ss) {
                 from_slot(ids);
                 // Retain the matching prefix in sequence zero. A yielded prompt
                 // or co-read has no completed output and must never be evicted.
-                if (idle_kv && slots.size() == 2) {
-                    for (size_t b = 0; b < slots.size(); ++b) {
-                        Slot& old = slots[b];
-                        if (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192) continue;
-                        const auto tokens = old.held.size();
-                        const size_t bytes = engine.release_idle_kv(int(b) + 1);
-                        if (!bytes) continue;
-                        old = Slot{};
-                        std::fprintf(stderr, "shale-idle-kv slot=%zu tokens=%zu unmapped=%zu\n", b, tokens, bytes);
-                    }
-                }
+                if (idle_kv && slots.size() == 2) reclaim_completed();
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
