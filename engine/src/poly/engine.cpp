@@ -2238,6 +2238,35 @@ int64_t Engine::kv_ahead() const {
 #endif
 }
 
+size_t Engine::release_idle_kv(int slot) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+    (void) slot;
+    return 0;
+#else
+    if (!draft_h_from_residual() || streams() != 4 || opt_.batch != 2) return 0;
+    if (!vmm_ || !opt_.kv_grow || opt_.kv_resident || next_ || split_ || !step_seqs_.empty() ||
+        win_ || bound_ != 0 || slot <= 0 || slot >= sequences()) return 0;
+    Seq& q = seqs_[(size_t) slot];
+    const int64_t floor = kv_rows_for(1);
+    if (q.twin_k.base || q.twin_v.base || q.kv.empty() || q.kv_rows <= floor) return 0;
+    // Only discard an inactive sequence. Keep virtual addresses stable for recorded graphs.
+    OnCard here(device_, split_);
+    ck(cudaDeviceSynchronize(), "idle slot KV");
+    size_t freed = 0;
+    for (Kv& k : q.kv) {
+        const size_t before = k.mapped;
+        vmm_unmap(k, size_t((floor + k.per - 1) / k.per) * k.bytes);
+        freed += before - k.mapped;
+    }
+    if (!freed) return 0;
+    q.images.clear();
+    q.kv_rows = floor;
+    q.kv_reach = q.pos = 0;
+    q.ahead_pos = -1;
+    return freed;
+#endif
+}
+
 size_t Engine::trim_kv(int64_t end) {
     size_t freed = 0;
     for (Engine* e = this; e; e = e->next_.get()) freed += e->trim_card_kv(end);

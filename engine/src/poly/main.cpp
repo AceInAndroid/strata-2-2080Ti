@@ -5,6 +5,7 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
+#include "draft_budget.hpp"
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
@@ -1565,6 +1566,12 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
     std::vector<size_t> which;
+    strata::poly::DraftBudget budget;
+    const char* mode = std::getenv("SHALE_DUAL_MTP");
+    const bool adaptive = mode && std::strcmp(mode, "auto") == 0;
+    const bool skip_both = mode && std::strcmp(mode, "off") == 0;
+    const char* idle_env = std::getenv("SHALE_IDLE_KV");
+    const bool idle_kv = idle_env && std::strcmp(idle_env, "1") == 0;
     const auto step = [&] {
         seqs.clear();
         feed.clear();
@@ -1578,6 +1585,7 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
+        const bool dual = guessing && slots.size() == 2 && which.size() == 2;
         // every slot greedy with no penalty: the card picks, Sampler::pick()'s most_likely() to the token
         const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) {
             const Sampling& s = slots[b].s;
@@ -1585,10 +1593,25 @@ int serve(Session& ss) {
                    (s.penalty_last_n == 0 ||
                     (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
         });
+        // Timing-dependent changes of batch shape can perturb seeded sampling.
+        // Keep both drafts if either client uses the CPU sampling path.
+        const bool tune = dual && adaptive && on_card && engine.step_rows_alone() >= 4;
+        if (!tune) budget = {};
+        const auto began = tune ? Clock::now() : Clock::time_point{};
         try {
             if (guessing) {
                 guess.resize(seqs.size());
-                engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                // Still pass a non-null guesses array. keep_step must catch up
+                // the skipped slot's draft KV and residual before it resumes.
+                if (dual && skip_both) {
+                    std::fill(guess.begin(), guess.end(), -1);
+                } else if (tune && budget.probe >= 0) {
+                    const int peer = 1 - budget.probe;
+                    guess[budget.probe] = -1;
+                    engine.draft_many(&seqs[peer], &feed[peer], 1, &guess[peer]);
+                } else {
+                    engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
+                }
                 // a step of more rows reads them as a prompt batch, whose kernels round otherwise: the slots past
                 // that many check no guess this step
                 for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i)
@@ -1685,6 +1708,9 @@ int serve(Session& ss) {
         if (guessing) {
             try {
                 engine.keep_step(kept.data());
+                if (tune && slots[0].active && slots[1].active)
+                    budget.observe(kept[0], kept[1], ms_since(began));
+                else budget = {};
                 if (which.size() == 2 && std::getenv("SHALE_BATCH_TRACE"))
                     std::fprintf(stderr,"shale-kept extra=%d,%d\n",kept[0]-1,kept[1]-1);
             } catch (const std::exception& e) {
@@ -1831,6 +1857,7 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
+            budget = {};
             admit = (int) b;
             admit_max = mn;
             line = std::string(img ? "GENI 1" : "GEN 1") + e2;
@@ -2125,6 +2152,19 @@ int serve(Session& ss) {
             } else {
                 engine.bind(0);
                 from_slot(ids);
+                // Retain the matching prefix in sequence zero. A yielded prompt
+                // or co-read has no completed output and must never be evicted.
+                if (idle_kv && slots.size() == 2) {
+                    for (size_t b = 0; b < slots.size(); ++b) {
+                        Slot& old = slots[b];
+                        if (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192) continue;
+                        const auto tokens = old.held.size();
+                        const size_t bytes = engine.release_idle_kv(int(b) + 1);
+                        if (!bytes) continue;
+                        old = Slot{};
+                        std::fprintf(stderr, "shale-idle-kv slot=%zu tokens=%zu unmapped=%zu\n", b, tokens, bytes);
+                    }
+                }
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
