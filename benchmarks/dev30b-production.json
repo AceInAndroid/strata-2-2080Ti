@@ -1,0 +1,36 @@
+{
+  "release": "dev30b",
+  "source": "e8f3d2176fda189970f1a384b5dd989e05a13faa",
+  "engine_sha256": "8ac5bb97667c9a3261e52dc42e69b6872d957299475c8433dbc6078d59f9880a",
+  "target": "sm_75",
+  "slots": 2,
+  "context": 262144,
+  "environment_overrides": {
+    "STRATA_MOE_CTA_V06": "1",
+    "STRATA_DECODE_BUBBLE_V06": "15",
+    "STRATA_BF16_GEMV_V06": "4",
+    "STRATA_GPU_SAMPLE": "0",
+    "STRATA_SPEC_REJECT": "0",
+    "SHALE_GR_SPLIT": "1",
+    "SHALE_GR_MASK": "3",
+    "SHALE_SHORT_ROWS": "4",
+    "SHALE_SM75_QKV4": "1",
+    "SHALE_SHORT_PAIR_TAIL": "1",
+    "SHALE_SM75_OUT4": "1",
+    "SHALE_MOE_PAIRS": "1",
+    "SHALE_KV_REFILL": "1",
+    "SHALE_Q4_BATCH_MTP": "1",
+    "SHALE_TOOL_GUIDANCE": "1",
+    "SHALE_FAST_YIELD": "1",
+    "SHALE_DUAL_MTP": "on",
+    "SHALE_IDLE_KV": "1",
+    "SHALE_PREFILL_POLL": "1",
+    "SHALE_IDLE_REFILL": "1"
+  },
+  "live_checks": {
+    "vision_passed": 11,
+    "vision_total": 11,
+    "text_passed": 16,
+    "text_total": 20
+  }
+}
