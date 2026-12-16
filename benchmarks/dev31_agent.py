@@ -47,7 +47,25 @@ TOOLS = [tool('read_project', 'Read schema and report.sql'),
          tool('run_tests', 'Run public test using current file')]
 
 
-def run(client, url, model, root, case):
+def screen(folder, result, index):
+    import base64
+    import os
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = Image.new('RGB', (940, 330), '#131d2b')
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype('consola.ttf' if os.name == 'nt' else 'DejaVuSansMono.ttf', 26)
+    lines = ['SQLite Report  /  Public test', 'PASS' if result['passed'] else 'FAIL',
+             'Expected  ' + str(result.get('expected')), 'Actual    ' + str(result.get('actual')),
+             str(result.get('error', ''))]
+    for y, line in enumerate(lines):
+        draw.text((28, 26 + 58*y), line, fill='#e3f1ff' if y != 1 else '#ffc468', font=font)
+    path = folder / f'test-{index}.png'
+    image.save(path)
+    return dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(path.read_bytes()).decode()))
+
+
+def run(client, url, model, root, case, *, visual=False):
     folder = root / case[0]
     folder.mkdir(parents=True, exist_ok=False)
     path = folder / 'report.sql'
@@ -55,6 +73,11 @@ def run(client, url, model, root, case):
     assert not check(path, case, 0)['passed']
     prompt = ('Fix report.sql. Read the project, run the failing test first, then edit and rerun. '
               'Use one tool at a time. After passing, summarize the fix. ' + case[1])
+    if visual:
+        prompt = ('Fix report.sql. Read the project and run the test before editing. Test output is provided '
+                  'as an image after each test. Use one tool at a time. After editing, rerun the test. '
+                  'If it passes, reply only with JSON containing the key rows and the actual rows from the '
+                  'last image as an array of arrays. ' + case[1])
     messages = [dict(role='user', content=prompt)]
     start = time.monotonic()
     trace = []
@@ -95,14 +118,24 @@ def run(client, url, model, root, case):
         else:
             break
         trace.append((name, result.get('passed')))
-        messages.append(dict(role='tool', tool_call_id=call['id'], content=json.dumps(result, default=str)[:2048]))
+        if visual and name == 'run_tests':
+            messages.append(dict(role='tool', tool_call_id=call['id'], content='See attached image'))
+            messages.append(dict(role='user', content=[dict(type='text', text='Test output'), screen(folder, result, turn)]))
+        else:
+            messages.append(dict(role='tool', tool_call_id=call['id'], content=json.dumps(result, default=str)[:2048]))
     (folder / 'history.json').write_text(json.dumps(messages, indent=2), encoding='utf8')
     tests = [check(path, case, i)['passed'] for i in range(len(DATA))]
     writes = [i for i, item in enumerate(trace) if item[0] == 'write_report']
     flow = bool(writes and ('read_project', None) in trace[:writes[0]] and
                 ('run_tests', False) in trace[:writes[0]] and ('run_tests', True) in trace[writes[-1]+1:])
-    return dict(task=case[0], trace=trace, tests=tests, finished=finished, thinking=thinking,
-                passed=finished and flow and all(tests) and not thinking, tokens=tokens,
+    matches = None
+    if visual:
+        try:
+            matches = finished and json.loads(msg['content']) == {'rows': [list(row) for row in case[3][0]]}
+        except ValueError:
+            matches = False
+    return dict(task=case[0], json_matches=matches, trace=trace, tests=tests, finished=finished, thinking=thinking,
+                passed=matches is not False and finished and flow and all(tests) and not thinking, tokens=tokens,
                 seconds=round(time.monotonic()-start, 3))
 
 
@@ -116,11 +149,12 @@ if __name__ == '__main__':
     parser.add_argument('model')
     parser.add_argument('output', type=Path, help='New folder for generated files and transcripts')
     parser.add_argument('--url', default='http://127.0.0.1:8088')
+    parser.add_argument('--visual', action='store_true', help='Provide SQLite output as PNG only (requires Pillow)')
     options = parser.parse_args()
     options.output.mkdir(parents=True, exist_ok=False)
     with requests.Session() as session:
         session.trust_env = False
         session.headers['Authorization'] = 'Bearer ' + getpass.getpass('API key: ')
-        results = [run(session, options.url.rstrip('/'), options.model, options.output, case) for case in CASES]
+        results = [run(session, options.url.rstrip('/'), options.model, options.output, case, visual=options.visual) for case in CASES]
     print(json.dumps(results, indent=2))
     raise SystemExit(0 if all(row['passed'] for row in results) else 1)
