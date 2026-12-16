@@ -1760,6 +1760,11 @@ int serve(Session& ss) {
     long long ids_n = 0;
     bool text = true, failed = false;
     Clock::time_point piece_t0;
+    // Bound the interval between scheduler polls without changing CUDA row limits.
+    const bool trace_poll = std::getenv("SHALE_POLL_TRACE") != nullptr;
+    const char* poll = std::getenv("SHALE_PREFILL_POLL");
+    const int idle_calls = slots.size() == 2 && poll && poll[0] >= '1' && poll[0] <= '8' && !poll[1]
+                         ? poll[0] - '0' : kPiece;
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         for (const std::string& l : lines.take("BSTOP ")) {
             const int b = std::atoi(l.c_str() + 6);
@@ -1769,6 +1774,8 @@ int serve(Session& ss) {
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
             ids_n - at > (long long) engine.max_rows()) {
+            if (trace_poll) std::fprintf(stderr, "shale-yield at=%lld slot=%d cached=%d\n",
+                                         (long long) at, to, engine.cached_experts());
             gives_to = to;
             return false;
         }
@@ -1782,7 +1789,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        ss.piece_calls = writing() ? 1 : kPiece;
+        ss.piece_calls = writing() ? 1 : (text ? idle_calls : kPiece);
         piece_t0 = Clock::now();
         return true;
     };
@@ -2188,7 +2195,7 @@ int serve(Session& ss) {
                 engine.bind(0);
                 ids_n = n;
                 text = pictures.at.empty();
-                ss.piece_calls = writing() ? 1 : kPiece;
+                ss.piece_calls = writing() ? 1 : (text ? idle_calls : kPiece);
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
@@ -2196,6 +2203,8 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
+                if (trace_poll) std::fprintf(stderr, "shale-poll n=%lld calls=%d cached=%d\n",
+                                             (long long) n, ss.piece_calls, engine.cached_experts());
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
