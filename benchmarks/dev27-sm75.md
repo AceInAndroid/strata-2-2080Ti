@@ -23,3 +23,30 @@ Windows、CUDA 13.2、RTX 2080 Ti 22 GB、原版 GSQ-RCO IQ3_XXS，双槽、INT8
 131K 全开组合第二轮 100 轮双用户（含 20 次取消），精确 176/200，22 条多了文字，另 2 条 32 token 内未给出编号，未检出对方编号。精确回答首字 P50/P95 223.59/506.95 ms。原服务复测同一脚本 190/200，P50 221.60 ms。两次预热历史不同，未定位到单个开关。组合的文本 16/20，视觉 11/11，三轮工具通过，16K 检索单组严格 JSON 通过，2828.8 tok/s。未跑新构建的 128K、256K 和长期压力验收。保留 dev26i 正式版，dev27 仅供实验。
 
 SHA256 (Windows test binary) `4cce381eb1c575158e3ca6ea4d55ffa3c06bf6a2d7ac77908031977711161a78`
+
+## dev27b · 2026-12-16
+
+Use the existing 131072-token draft vocabulary with the following overrides for further experiments. Keep dev26i live. Both new BF16 dispatch modes independently lost exact answers. Disabling them restores the baseline hit set without editing answers. The first divergent floating-point operation has not been established.
+
+```ini
+STRATA_MOE_CTA_V06=1
+STRATA_DECODE_BUBBLE_V06=15
+STRATA_BF16_GEMV_V06=0
+STRATA_GPU_SAMPLE=0
+STRATA_SPEC_REJECT=0
+```
+
+Each fresh process ran six prompt boundaries, then the same 100 rounds with 80 overlapping pairs and 20 cancellations. All six runs passed all boundaries and had zero peer IDs in responses. TTFT includes exact responses only. Run `python benchmarks/compare_dev27b.py BASE-stress.json RUN-stress.json` against local logs. Masks are CTA / Bubble / BF16. All dev27b tests used the dev27 binary listed above.
+
+| Run | Masks | Exact /200 | Own ID | Same raw answer as base | Lost exact vs base | TTFT P50/P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| dev26i | — | 190 | 199 | 200 | 0 | 233.50 / 500.99 |
+| off | 0/0/0 | 190 | 199 | 200 | 0 | 230.49 / 508.05 |
+| combined | 1/15/3 | 176 | 197 | 171 | 21 | 223.61 / 505.53 |
+| BF16 rows 2–8 | 0/0/1 | 179 | 195 | 171 | 20 | 220.88 / 505.27 |
+| BF16 row 1 | 0/0/2 | 186 | 200 | 179 | 12 | 218.63 / 506.12 |
+| CTA + Bubble | 1/15/0 | 190 | 199 | 199 | 0 | 220.39 / 499.05 |
+
+仅保留 CTA 和 Bubble 后，唯一不同的是 098-579415 的解释措辞，双方均未在 32 token 内给出编号。全开时 080-571401 在 64 token 限制下泄漏思考结束标签，128 token 下明确拒答。082-419970 延长后先解释再返回编号。正式版和 1/15/0 在这两条的 32、64、128 token 测试中全部精确。未逐层证实归约顺序是原因。
+
+1/15/0 通过文本基线 16/20、视觉 11/11、三轮工具、准入、排队和取消释放。2048 token 三次中位数为中文 174.1、英文 197.2、代码 269.8 tok/s。生成代码未执行。16,384、131,072、261,632 token 各一组串行检索均通过严格 JSON 校验，冷预填充分别为 2775.4、2443.5、2148.5 tok/s。未覆盖双路长文和连续压力验收。
