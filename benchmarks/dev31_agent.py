@@ -65,7 +65,7 @@ def screen(folder, result, index):
     return dict(type='image_url', image_url=dict(url='data:image/png;base64,' + base64.b64encode(path.read_bytes()).decode()))
 
 
-def run(client, url, model, root, case, *, visual=False):
+def run(client, url, model, root, case, *, visual=False, final_json=False):
     folder = root / case[0]
     folder.mkdir(parents=True, exist_ok=False)
     path = folder / 'report.sql'
@@ -88,6 +88,9 @@ def run(client, url, model, root, case, *, visual=False):
     for turn in range(10):
         body = dict(model=model, temperature=0, max_tokens=768, tools=TOOLS, messages=messages,
                     stream=False, chat_template_kwargs=dict(enable_thinking=False), reasoning_effort='none')
+        # Keep tool turns unconstrained. Only the verified final screenshot needs JSON.
+        if visual and final_json and trace and trace[-1] == ('run_tests', True):
+            body['response_format'] = {'type': 'json_object'}
         response = client.post(url + '/v1/chat/completions', json=body, timeout=90)
         response.raise_for_status()
         data = response.json()
@@ -150,11 +153,14 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path, help='New folder for generated files and transcripts')
     parser.add_argument('--url', default='http://127.0.0.1:8088')
     parser.add_argument('--visual', action='store_true', help='Provide SQLite output as PNG only (requires Pillow)')
+    parser.add_argument('--final-json', action='store_true', help='Request JSON mode on the final screenshot turn')
     options = parser.parse_args()
+    if options.final_json and not options.visual:
+        parser.error('--final-json requires --visual')
     options.output.mkdir(parents=True, exist_ok=False)
     with requests.Session() as session:
         session.trust_env = False
         session.headers['Authorization'] = 'Bearer ' + getpass.getpass('API key: ')
-        results = [run(session, options.url.rstrip('/'), options.model, options.output, case, visual=options.visual) for case in CASES]
+        results = [run(session, options.url.rstrip('/'), options.model, options.output, case, visual=options.visual, final_json=options.final_json) for case in CASES]
     print(json.dumps(results, indent=2))
     raise SystemExit(0 if all(row['passed'] for row in results) else 1)
