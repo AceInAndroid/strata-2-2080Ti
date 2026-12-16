@@ -945,6 +945,9 @@ void Qwen4::alloc_caches() {
         d_small_dst_ptrs_ = (float**) dmalloc((size_t) (1 + n_gdn_) * sizeof(float*), "GDN small dst ptrs");
         d_gdn_bank_ = (int*) dmalloc(sizeof(int), "GDN active bank flag");
         zero_vram(d_gdn_bank_, sizeof(int));
+        h_gdn_bank_ = (int*) hmalloc(sizeof(int), "GDN active bank host");
+        *h_gdn_bank_ = 0;
+        gdn_bank_pending_ = false;
         ck(cudaMemcpy(d_gdn_s_ptrs_[0], h_s0.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s0 ptrs");
         ck(cudaMemcpy(d_gdn_s_ptrs_[1], h_s1.data(), (size_t) n_gdn_ * sizeof(float*), cudaMemcpyHostToDevice), "gdn s1 ptrs");
         ck(cudaMemcpy(d_small_dst_ptrs_, h_small.data(), (size_t) (1 + n_gdn_) * sizeof(float*), cudaMemcpyHostToDevice), "gdn small ptrs");
@@ -3697,7 +3700,14 @@ bool Qwen4::on_keep_fast(int n, int win) {
     if (win <= 1) return true;
     if (n == win) {
         gdn_active_bank_ = 1 - gdn_active_bank_;
-        if ((q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, gdn_active_bank_, st_);
+        if ((q4_d4_v05_mask() & 1) && d_gdn_bank_) {
+            if ((decode_bubble_v06_mask() & 8) && h_gdn_bank_ && draft_) {
+                *h_gdn_bank_ = gdn_active_bank_;
+                gdn_bank_pending_ = true;
+            } else {
+                q4_set_i32(d_gdn_bank_, gdn_active_bank_, st_);
+            }
+        }
         return true;
     }
     const size_t past_n = size_t(3) * (size_t) conv_dim_;
@@ -3710,16 +3720,37 @@ bool Qwen4::on_keep_fast(int n, int win) {
     return true;
 }
 
+bool Qwen4::keep_bank_copy(void** dst_dev, const void** src_host) const {
+    if (!gdn_bank_pending_ || !d_gdn_bank_ || !h_gdn_bank_) return false;
+    *dst_dev = d_gdn_bank_;
+    *src_host = h_gdn_bank_;
+    return true;
+}
+
+void Qwen4::clear_keep_bank_pending() {
+    gdn_bank_pending_ = false;
+}
+
+void Qwen4::flush_keep_bank_pending() {
+    if (!gdn_bank_pending_) return;
+    gdn_bank_pending_ = false;
+    if (d_gdn_bank_) q4_set_i32(d_gdn_bank_, gdn_active_bank_, st_);
+}
+
 void Qwen4::on_state_barrier() {
     if (!gdn_pp_active_ || gdn_active_bank_ == 0) return;
     const size_t s_n = (size_t) v_heads_ * (size_t) s_dim_ * (size_t) s_dim_;
     q4_gdn_copy_bank(d_gdn_s_ptrs_[0], d_gdn_s_ptrs_[1], n_gdn_, s_n, st_);
     gdn_active_bank_ = 0;
+    gdn_bank_pending_ = false;
+    if (h_gdn_bank_) *h_gdn_bank_ = 0;
     if ((q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
 }
 
 void Qwen4::on_reset() {
     gdn_active_bank_ = 0;
+    gdn_bank_pending_ = false;
+    if (h_gdn_bank_) *h_gdn_bank_ = 0;
     if (gdn_pp_active_ && (q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
     for (Block& B : blocks_) {
         B.h_kv_synced = 0;
@@ -4134,6 +4165,8 @@ void Qwen4::save_extra_layer(int il, int64_t pos, uint8_t* dst) {
 
 void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     gdn_active_bank_ = 0;
+    gdn_bank_pending_ = false;
+    if (h_gdn_bank_) *h_gdn_bank_ = 0;
     if (gdn_pp_active_ && (q4_d4_v05_mask() & 1) && d_gdn_bank_) q4_set_i32(d_gdn_bank_, 0, st_);
     if (has_ple_ && runs(ple_layer_)) {
         const int n_prev = ple_ngram_ - 1;

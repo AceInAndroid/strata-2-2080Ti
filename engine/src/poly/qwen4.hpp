@@ -47,6 +47,9 @@ protected:
     void on_keep_replay(bool active) override;
     bool gdn_pingpong_enabled() const override;
     bool on_keep_fast(int n, int win) override;
+    bool keep_bank_copy(void** dst_dev, const void** src_host) const override;
+    void clear_keep_bank_pending() override;
+    void flush_keep_bank_pending() override;
     void on_state_barrier() override;
     void on_reset() override;
     void set_df2_active(bool on) override;
@@ -411,6 +414,8 @@ private:
     float** d_gdn_s_ptrs_[2] = {nullptr, nullptr};
     float** d_small_dst_ptrs_ = nullptr;
     int* d_gdn_bank_ = nullptr;
+    int* h_gdn_bank_ = nullptr;
+    bool gdn_bank_pending_ = false;
 };
 
 }  // namespace strata::poly
