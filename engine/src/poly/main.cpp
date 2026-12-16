@@ -673,7 +673,17 @@ struct Session {
         engine.images(pictures.at.data(), (int) pictures.at.size());
         // Diagnostic control: exercise the same reset as an unrelated prompt.
         const char* reread = std::getenv("SHALE_REREAD_PROMPT");
-        r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) : kept.resume(ids);
+        // Use an existing four-row boundary for repeated text templates. Saved
+        // checkpoints have no origin tag, so exclude this position on other paths.
+        constexpr int64_t prefix_at = 12;
+        static const bool short_prefix = [] {
+            const char* v = std::getenv("SHALE_SHORT_PREFIX");
+            return v && std::atoi(v) == 1;
+        }();
+        const bool prefix_ok = short_prefix && n <= 128 && pictures.at.empty() && co_read.empty() &&
+                               !std::getenv("SHALE_SCALAR_SHORT");
+        r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) :
+                   kept.resume(ids, short_prefix && !prefix_ok ? prefix_at : -1);
         const bool trace_cache = std::getenv("SHALE_POLL_TRACE") != nullptr;
         const auto trim_start = trace_cache ? Clock::now() : Clock::time_point{};
         if (const size_t freed = hold_trim && !trim_step ? 0 : engine.trim_kv(n, trim_step)) {
@@ -727,7 +737,8 @@ struct Session {
             const bool short_suffix = suffix_limit > 0 && n - r.resume <= std::min(suffix_limit, 512);
             const int cap = small && !pictures_any && (n <= 128 || short_suffix) && co_read.empty() ? std::atoi(small) : 0;
             const int64_t m = last || scalar ? 1 : cap > 0 ? std::min<int64_t>(room,cap) : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            kept.before(i, last);
+            const bool mark_prefix = prefix_ok && cap == 4 && i == prefix_at;
+            kept.before(i, last || mark_prefix);
             if (text && !last && !scalar) {
                 kept.inside(i, m, due);
                 marks.clear();

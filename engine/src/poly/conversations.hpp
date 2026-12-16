@@ -59,14 +59,14 @@ public:
     }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
-    int64_t resume(const std::vector<int32_t>& ids) {
+    int64_t resume(const std::vector<int32_t>& ids, int64_t skip_mark = -1) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
         size_t best = cur_;
         int64_t at = 0, same = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
-            const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
+            const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n, skip_mark);
             if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
         }
         ++clock_;
@@ -75,7 +75,7 @@ public:
         int64_t best_far = at, best_same = 0;
         for (size_t i = 0; i < pinned_.size(); ++i) {
             const int64_t c = common(pinned_[i].slot.seq, ids);
-            const int64_t f = marked(pinned_[i].slot, c, n);
+            const int64_t f = marked(pinned_[i].slot, c, n, skip_mark);
             if (f > best_far ||
                 (f == best_far && best_pin < pinned_.size() &&
                  (c > best_same || (c == best_same && pinned_[i].stamp > pinned_[best_pin].stamp)))) {
@@ -657,16 +657,16 @@ private:
     }
 
     // How far into a prompt of n tokens slot i gets it, given that they start with `same` tokens alike.
-    int64_t reach(size_t i, int64_t same, int64_t n) const {
+    int64_t reach(size_t i, int64_t same, int64_t n, int64_t skip_mark) const {
         const Slot& s = slots_[i];
         if (i == cur_ && same > 0 && same == len(s) && n > same) return same;   // the engine is right there
-        return marked(s, same, n);
+        return marked(s, same, n, skip_mark);
     }
     // The last checkpoint of s a prompt of n tokens can be taken up from, when they start with `same` tokens alike.
-    static int64_t marked(const Slot& s, int64_t same, int64_t n) {
+    static int64_t marked(const Slot& s, int64_t same, int64_t n, int64_t skip_mark) {
         int64_t at = 0;
         for (const Checkpoint& m : s.marks)
-            if (m.pos <= std::min(same, n - 1)) at = m.pos;
+            if (m.pos != skip_mark && m.pos <= std::min(same, n - 1)) at = m.pos;
         return at;
     }
 
