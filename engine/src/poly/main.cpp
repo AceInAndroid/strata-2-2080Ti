@@ -364,9 +364,14 @@ std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std:
 // stdin on its own thread, so a STOP is seen while a request runs
 class Lines {
 public:
+    static bool trace_queue() {
+        static const bool enabled = std::getenv("SHALE_POLL_TRACE") != nullptr;
+        return enabled;
+    }
     struct Item {
         std::string line;
         std::vector<int32_t> ids;
+        Clock::time_point queued = trace_queue() ? Clock::now() : Clock::time_point{};
     };
 
     Lines() : th_([this] { read(); }) { th_.detach(); }
@@ -376,6 +381,7 @@ public:
         cv_.wait(l, [this] { return !q_.empty(); });
         Item it = std::move(q_.front());
         q_.pop_front();
+        if (trace_queue()) std::fprintf(stderr, "shale-queue ms=%.2f\n", ms_since(it.queued));
         last_ids_ = std::move(it.ids);
         return std::move(it.line);
     }
@@ -385,6 +391,7 @@ public:
         if (q_.empty()) return false;
         Item it = std::move(q_.front());
         q_.pop_front();
+        if (trace_queue()) std::fprintf(stderr, "shale-queue ms=%.2f\n", ms_since(it.queued));
         last_ids_ = std::move(it.ids);
         line = std::move(it.line);
         return true;
@@ -396,6 +403,7 @@ public:
             return false;
         Item it = std::move(q_.front());
         q_.pop_front();
+        if (trace_queue()) std::fprintf(stderr, "shale-queue ms=%.2f\n", ms_since(it.queued));
         last_ids_ = std::move(it.ids);
         line = std::move(it.line);
         return true;
@@ -560,6 +568,11 @@ struct Session {
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    static bool staged_refill() {
+        const char* policy = std::getenv("SHALE_REFILL_POLICY");
+        return policy && (!std::strcmp(policy, "slice") || !std::strcmp(policy, "defer"));
+    }
+    size_t refill_pending = 0; // trigger only; recompute the available budget on every idle pass
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
@@ -662,6 +675,7 @@ struct Session {
         const bool trace_cache = std::getenv("SHALE_POLL_TRACE") != nullptr;
         const auto trim_start = trace_cache ? Clock::now() : Clock::time_point{};
         if (const size_t freed = engine.trim_kv(n)) {
+            if (staged_refill()) refill_pending = engine.needs_idle_refill() ? freed : 0;
             const int had = engine.cached_experts();
             engine.mind_vram();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
@@ -1584,7 +1598,10 @@ int serve(Session& ss) {
             Slot& old = slots[b];
             if (old.active || !old.produced || !old.first.empty() || old.held.size() < 8192) continue;
             const auto tokens = old.held.size();
+            const bool trace = std::getenv("SHALE_POLL_TRACE") != nullptr;
+            const auto start = trace ? Clock::now() : Clock::time_point{};
             const size_t bytes = engine.release_idle_kv(int(b) + 1);
+            if (trace) std::fprintf(stderr, "shale-unmap slot=%zu ms=%.2f\n", b, ms_since(start));
             if (!bytes) continue;
             total += bytes;
             old = Slot{};
@@ -1820,9 +1837,13 @@ int serve(Session& ss) {
                 // The worker is idle. Leave sequence zero and pending reads intact.
                 if (idle_refill && co_pending.empty() && engine.needs_idle_refill()) {
                     const auto start = Clock::now();
-                    const size_t freed = reclaim_completed();
+                    const size_t freed = std::max(reclaim_completed(), ss.refill_pending);
+                    ss.refill_pending = 0;
                     if (freed) {
+                        const int before = engine.cached_experts();
                         engine.refill_from_pool(freed);
+                        if (engine.cached_experts() > before && engine.needs_idle_refill() && ss.staged_refill())
+                            ss.refill_pending = freed;
                         std::fprintf(stderr, "shale-idle-refill cached=%d ms=%.2f\n",
                                      engine.cached_experts(), ms_since(start));
                     }

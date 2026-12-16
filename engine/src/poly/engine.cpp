@@ -2289,7 +2289,7 @@ size_t Engine::trim_card_kv(int64_t end) {
         freed += had - k.mapped;
     }
     kv_rows_ = rows;
-    refill_from_pool(freed);
+    refill_from_pool(freed, true);
     return freed;
 }
 
@@ -2300,16 +2300,27 @@ bool Engine::needs_idle_refill() const {
            !freeze_experts_ && decode_graph_sm75();
 }
 
-void Engine::refill_from_pool(size_t freed) {
+void Engine::refill_from_pool(size_t freed, bool foreground) {
     // Reuse already committed pool pages at the request boundary. The normal
     // growth policy measures external headroom, not pages just returned by KV.
     if (freed && needs_idle_refill()) {
         OnCard here(device_, split_);
         const size_t have = vpool_bytes(), slack = 2 * kv_step_bytes();
-        const size_t bytes = have > slack ? (have - slack) / kArenaPiece * kArenaPiece : 0;
+        size_t bytes = have > slack ? (have - slack) / kArenaPiece * kArenaPiece : 0;
+        const char* policy = std::getenv("SHALE_REFILL_POLICY");
+        const char* idle = std::getenv("SHALE_IDLE_REFILL");
+        const char* kv = std::getenv("SHALE_IDLE_KV");
+        if (policy && idle && kv && std::strcmp(idle, "1") == 0 && std::strcmp(kv, "1") == 0) {
+            if (foreground && std::strcmp(policy, "defer") == 0) return;
+            if (std::strcmp(policy, "slice") == 0) bytes = std::min(bytes, size_t(256) << 20);
+        }
         if (bytes && evaluate_vram_budget(vram_budget_config(), query_vram_snapshot(0, true)).action !=
                          VramPressureAction::ShrinkAndFree) {
+            const bool trace = std::getenv("SHALE_POLL_TRACE") != nullptr;
+            const auto start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const int added = grow_cache(bytes);
+            if (trace) std::fprintf(stderr, "shale-grow foreground=%d added=%d ms=%.2f\n", int(foreground), added,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
             std::fprintf(stderr, "shale-refill freed=%zu pool=%zu budget=%zu added=%d cached=%d\n",
                          freed, have, bytes, added, cached_experts());
         }
