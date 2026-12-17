@@ -1,13 +1,13 @@
 # 面向 RTX 2080 Ti 22GB 的长期维护版 Qwen4 推理引擎
 
-本项目长期维护 Windows 单卡双槽服务。推理正确性、模型兼容性、多用户调度、MTP 和 KV 管理以 Strata 为参考。SM75 内核、投机解码、CUDA Graph 与长上下文加速从 Shale 选择性移植。本分支负责双槽可靠性、专家布局一致性、视觉、API 兼容和服务恢复。正式版为 dev26i INT8。[上游评估及实测](benchmarks/strata-v0232.md)。
+本项目长期维护 Windows 单卡双槽服务。推理正确性、模型兼容性、多用户调度、MTP 和 KV 管理以 Strata 为参考。SM75 内核、投机解码、CUDA Graph 与长上下文加速从 Shale 选择性移植。本分支负责双槽可靠性、专家布局一致性、视觉、API 兼容和服务恢复。[RC2 双槽实测与部署参数](benchmarks/dev31i2-rc2.md)。[上游评估及实测](benchmarks/strata-v0232.md)。
 
 
 [English](README.md) · [逐轮实测 CSV](benchmarks/dev26i-sm75.csv) · [上游 Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
 
 这个 Windows 分支针对单张改装 22 GB RTX 2080 Ti 优化 Qwen4 双槽推理。dev26i 在 MTP CUDA Graph 捕获和重放前刷新专家槽位表，避免长输入重映射后继续使用旧地址。网关增加按密钥限制并发、取消后释放容量和可选的 Qwen4 工具提示。
 
-## 与原 Strata 服务的同机对照
+## dev26i 与原 Strata 服务的同机对照
 
 | 任务 | Strata (tok/s) | Shale (tok/s) | 提升 |
 |---|---:|---:|---:|

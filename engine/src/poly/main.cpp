@@ -2412,6 +2412,29 @@ int serve(Session& ss) {
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();
             }
+            // The batch slot now owns a complete, synchronized copy. Park the
+            // staging prefix before returning its redundant KV pages to MoE.
+            // Never touch a suspended read, coalesced admission or active slot.
+            static const bool recycle = [] {
+                const char* v = std::getenv("SHALE_DUAL_RECYCLE");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            if (recycle && idle_refill && goes_on && !ahead && co_used.empty() &&
+                sl.held.size() >= 131072 && admit_max >= 256 && slots[1 - admit].active &&
+                engine.needs_idle_refill()) {
+                const auto start = Clock::now();
+                const int before = engine.cached_experts();
+                engine.bind(0);
+                ss.kept.leave();
+                engine.reset();
+                // trim_kv protects the previous reach for one call. Sequence
+                // zero has been reset, so both reaches can now fall to one.
+                size_t freed = engine.trim_kv(1);
+                freed += engine.trim_kv(1);
+                engine.refill_from_pool(freed);
+                std::fprintf(stderr, "shale-dual-recycle bytes=%zu cached=%d->%d ms=%.2f\n",
+                             freed, before, engine.cached_experts(), ms_since(start));
+            }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             if (std::getenv("SHALE_PARITY_TRACE"))
                 std::fprintf(stderr, "parity-start slot=%d n=%lld first=%d ahead=%d active=%d\n", admit, n, (int) first, (int) ahead, (int) goes_on);

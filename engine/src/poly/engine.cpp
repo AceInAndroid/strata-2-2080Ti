@@ -2160,6 +2160,20 @@ void Engine::cover(int64_t end) {
     kv_reach_ = std::max(kv_reach_, end);
     if (kv_.empty() || end <= kv_rows_) return;
     if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
+    // A parked conversation can require several GiB after sequence zero
+    // was recycled. Re-budget in the same increments as copy_seq.
+    static const bool recycle = [] {
+        const char* v = std::getenv("SHALE_DUAL_RECYCLE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (recycle && bound_ == 0 && opt_.batch == 2 && !opt_.kv_resident && pool_on_ && vmm_) {
+        while (end - kv_rows_ > 8192) {
+            const int64_t before = kv_rows_;
+            cover(before + 8192);
+            if (kv_rows_ <= before) break;
+        }
+        if (end <= kv_rows_) return;
+    }
     const int64_t rows = kv_rows_for(end);
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     size_t more = 0;

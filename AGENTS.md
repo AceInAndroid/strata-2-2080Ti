@@ -39,7 +39,8 @@ For future SM75 stability and release tests include the two-client scenario in
 [benchmarks/dev31i_agent.py](benchmarks/dev31i_agent.py). Start with a 225,280-token prompt,
 interrupt its prefill twice, then interleave short requests with 20 follow-ups and 1–10 second
 simulated tool delays. Check both exact resume offsets and the answers. Include simultaneous
-longer generations and report measured TTFT separately from decode rate. Record failures and
+longer generations and report measured TTFT separately from decode rate. For each pair report both completion times and total tokens divided by the slower client time.
+Record failures and
 any skipped checks explicitly. Run on a test instance when the production GPU is idle.
 
 ## Working on the code

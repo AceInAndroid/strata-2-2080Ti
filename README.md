@@ -1,13 +1,13 @@
 # Qwen4 inference for RTX 2080 Ti 22 GB
 
-A long-term Windows maintenance branch for the 22 GB RTX 2080 Ti. We use Strata as the reference for inference correctness, model compatibility, scheduling, MTP and KV management. From Shale we adopt SM75 kernels, speculative decoding, CUDA Graphs and long-context optimizations. This fork maintains two-slot reliability, expert layout consistency, vision, API compatibility and service recovery. Stable service: dev26i INT8. [Development evidence and upstream policy](benchmarks/strata-v0232.md).
+A long-term Windows maintenance branch for the 22 GB RTX 2080 Ti. We use Strata as the reference for inference correctness, model compatibility, scheduling, MTP and KV management. From Shale we adopt SM75 kernels, speculative decoding, CUDA Graphs and long-context optimizations. This fork maintains two-slot reliability, expert layout consistency, vision, API compatibility and service recovery. [RC2 dual decode results and settings](benchmarks/dev31i2-rc2.md). [Development evidence and upstream policy](benchmarks/strata-v0232.md).
 
 
 [简体中文](README_ZH.md) · [Per-run CSV](benchmarks/dev26i-sm75.csv) · [Upstream Shale v0.5.0](https://github.com/2954-ly/shale/tree/b4af8f579beac7d490656b34cdf8cbd976945982)
 
 This Windows fork targets two-slot Qwen4 inference on a single RTX 2080 Ti modified to 22 GB. dev26i refreshes expert slot mappings before MTP CUDA Graph capture and replay so long prompts cannot leave the graph pointing at old slots. The gateway adds per-key concurrency limits, capacity release on cancellation and optional Qwen4 tool guidance.
 
-## Same GPU, previous Strata service vs deployed Shale
+## Same GPU, previous Strata service vs Shale dev26i
 
 | Workload | Strata (tok/s) | Shale (tok/s) | Gain |
 |---|---:|---:|---:|
