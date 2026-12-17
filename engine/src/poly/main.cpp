@@ -676,14 +676,20 @@ struct Session {
         // Use an existing four-row boundary for repeated text templates. Saved
         // checkpoints have no origin tag, so exclude this position on other paths.
         constexpr int64_t prefix_at = 12;
-        static const bool short_prefix = [] {
+        // Mode 2 postpones the extra state copy until a cached conversation shares
+        // the prefix. Use the comparison already performed during resume().
+        static const int prefix_mode = [] {
             const char* v = std::getenv("SHALE_SHORT_PREFIX");
-            return v && std::atoi(v) == 1;
+            return v ? std::atoi(v) : 0;
         }();
+        const bool short_prefix = prefix_mode == 1 || prefix_mode == 2;
         const bool prefix_ok = short_prefix && n <= 128 && pictures.at.empty() && co_read.empty() &&
                                !std::getenv("SHALE_SCALAR_SHORT");
+        int64_t common_rows = 0;
         r.resume = reread && std::atoi(reread) == 1 ? kept.resume({}) :
-                   kept.resume(ids, short_prefix && !prefix_ok ? prefix_at : -1);
+                   kept.resume(ids, short_prefix && !prefix_ok ? prefix_at : -1,
+                               prefix_ok && prefix_mode == 2 ? &common_rows : nullptr);
+        const bool save_prefix = prefix_ok && (prefix_mode == 1 || common_rows >= prefix_at);
         const bool trace_cache = std::getenv("SHALE_POLL_TRACE") != nullptr;
         const auto trim_start = trace_cache ? Clock::now() : Clock::time_point{};
         if (const size_t freed = hold_trim && !trim_step ? 0 : engine.trim_kv(n, trim_step)) {
@@ -737,7 +743,7 @@ struct Session {
             const bool short_suffix = suffix_limit > 0 && n - r.resume <= std::min(suffix_limit, 512);
             const int cap = small && !pictures_any && (n <= 128 || short_suffix) && co_read.empty() ? std::atoi(small) : 0;
             const int64_t m = last || scalar ? 1 : cap > 0 ? std::min<int64_t>(room,cap) : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            const bool mark_prefix = prefix_ok && cap == 4 && i == prefix_at;
+            const bool mark_prefix = save_prefix && cap == 4 && i == prefix_at;
             kept.before(i, last || mark_prefix);
             if (text && !last && !scalar) {
                 kept.inside(i, m, due);

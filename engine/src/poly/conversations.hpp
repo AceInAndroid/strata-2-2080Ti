@@ -59,14 +59,18 @@ public:
     }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
-    int64_t resume(const std::vector<int32_t>& ids, int64_t skip_mark = -1) {
+    int64_t resume(const std::vector<int32_t>& ids, int64_t skip_mark = -1,
+                   int64_t* longest_common = nullptr) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         const int64_t n = (int64_t) ids.size();
+        if (longest_common) *longest_common = 0;
         turn_ = -1;
         size_t best = cur_;
         int64_t at = 0, same = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
             const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n, skip_mark);
+            // Admission hint only. Restoring state still requires a reachable checkpoint.
+            if (longest_common) *longest_common = std::max(*longest_common, c);
             if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
         }
         ++clock_;
