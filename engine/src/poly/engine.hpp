@@ -570,6 +570,8 @@ public:
     int sequences() const { return (int) seqs_.size(); }
     int bound() const { return bound_; }
     void bind(int s);
+    bool can_transfer_prompt(int slot) const;
+    void transfer_prompt(int slot);
     /// One token for each of n sequences, together: tokens[i] fed to sequence seqs[i] at its position, as eval()
     /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
     /// differ; none of them has pictures past its position.  The bound sequence stays bound.

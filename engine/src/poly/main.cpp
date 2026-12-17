@@ -1214,6 +1214,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
 struct Slot {
     // Count verified rows only. A proposal clipped by the row limit is never offered.
     long long offered = 0, accepted = 0;
+    bool transferred = false;
+    std::shared_ptr<strata::spec::SuffixDrafter> suffix;
     void done(size_t index, const char* reason, double ms) const {
         if (offered)
             std::printf("BDONE %zu %lld %s %.1f drafts=%lld:%lld\n", index, produced, reason, ms, offered, accepted);
@@ -1663,6 +1665,77 @@ int serve(Session& ss) {
         if (!tune) budget = {};
         const auto began = tune ? Clock::now() : Clock::time_point{};
         try {
+            // The batch recurrent kernels snapshot one guess per slot. For
+            // longer greedy windows use each sequence's full rollback path,
+            // alternating after one verified window to bound peer latency.
+            static const int width = [] {
+                const char* v = std::getenv("SHALE_DUAL_WINDOW");
+                return v ? std::clamp(std::atoi(v), 0, 8) : 0;
+            }();
+            if (dual && on_card && !skip_both && width >= 3 && width <= engine.max_window() &&
+                (slots[0].transferred || slots[1].transferred) &&
+                !engine.guesses_at_once() && !slots[0].stop && !slots[1].stop &&
+                slots[0].max_new >= 256 && slots[1].max_new >= 256 &&
+                std::all_of(slots.begin(), slots.end(), [&](const Slot& sl) {
+                    return sl.max_new - sl.produced >= width && sl.held.size() + width <= engine.max_context();
+                })) {
+                budget = {};
+                const auto started = Clock::now();
+                int counts[2] = {}, lookups = 0, drafted = 0;
+                for (int b = 0; b < 2; ++b) {
+                    Slot& sl = slots[b];
+                    engine.bind(b + 1);
+                    int32_t w[8] = {sl.next};
+                    if (!sl.suffix) sl.suffix = std::make_shared<strata::spec::SuffixDrafter>(3, 64,
+                                                                 (size_t) engine.max_context() + 4096);
+                    const size_t from = sl.suffix->size();
+                    if (from < sl.held.size()) sl.suffix->append(sl.held.data() + from, sl.held.size() - from);
+                    sl.suffix->append(w[0]);
+                    const int copied = ss.look ? sl.suffix->propose(width - 1, w + 1) : 0;
+                    int m = 1;
+                    if (copied == width - 1 && sl.suffix->last_match() >= 5) {
+                        m = width;
+                        ++lookups;
+                    } else {
+                        while (m < std::min(width, 4)) {
+                            float prob = 0;
+                            w[m] = engine.draft(w[m - 1], m - 1, &prob);
+                            if (w[m] < 0) break;
+                            ++m;
+                            ++drafted;
+                            if (prob < 0.65f) break;
+                        }
+                    }
+                    engine.eval_picks();
+                    engine.window(w, m);
+                    sl.offered += m - 1;
+                    int used = 0;
+                    while (used < m) {
+                        sl.held.push_back(w[used]);
+                        sl.next = engine.picked(used++);
+                        ++sl.produced;
+                        std::printf("BT %d %d\n", b, (int) sl.next);
+                        const char* finish = ss.is_eos(sl.next) ? "stop" :
+                            sl.produced >= sl.max_new || (int64_t) sl.held.size() + 2 > engine.max_context()
+                                ? "length" : nullptr;
+                        if (finish) {
+                            sl.done(b, finish, ms_since(sl.t0));
+                            sl.active = false;
+                            break;
+                        }
+                        if (used == m || sl.next != w[used]) break;
+                        ++sl.accepted;
+                    }
+                    engine.keep(used);
+                    counts[b] = used;
+                }
+                engine.bind(0);
+                if (std::getenv("SHALE_DUAL_STATS"))
+                    std::fprintf(stderr, "dual-window rows=%d,%d lookup=%d mtp=%d ms=%.3f\n",
+                                 counts[0], counts[1], lookups, drafted, ms_since(started));
+                std::fflush(stdout);
+                return true;
+            }
             if (guessing) {
                 guess.resize(seqs.size());
                 // Still pass a non-null guesses array. keep_step must catch up
@@ -1692,11 +1765,14 @@ int serve(Session& ss) {
                 std::fprintf(stderr, "shale-dual slots=%zu,%zu drafts=%d\n", which[0], which[1], drafts);
             }
         } catch (const strata::poly::KvFull& e) {
+            // A per-slot window may be bound when cover() rejects growth.
+            engine.bind(0);
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
             for (size_t b : which) {
                 Slot& sl = slots[b];
+                if (!sl.active) continue;
                 sl.done(b, "length", ms_since(sl.t0));
                 sl.active = false;
             }
@@ -2351,7 +2427,12 @@ int serve(Session& ss) {
         // Fast yield can drop sequence zero's metadata, so normal admission
         // would replace the saved prefix with an empty vector on a BGEN retry.
         const bool suspended = admit >= 0 && r.gave_way >= 0 && gives_to == admit;
-        if (admit >= 0 && !ahead && !suspended) {
+        static const char* move_env = std::getenv("SHALE_DUAL_TRANSFER");
+        const bool transfer = move_env && std::strcmp(move_env, "1") == 0 && idle_refill &&
+            admit >= 0 && !ahead && !suspended && co_used.empty() && slots[1 - admit].active &&
+            n >= 131072 && admit_max >= 256 && first >= 0 && n + 2 <= engine.max_context() &&
+            std::strcmp(r.finish, "length") == 0 && engine.can_transfer_prompt(admit + 1);
+        if (admit >= 0 && !ahead && !suspended && !transfer) {
             try {
                 engine.copy_seq(0, admit + 1);
             } catch (const strata::poly::KvFull& e) {
@@ -2419,7 +2500,14 @@ int serve(Session& ss) {
                 const char* v = std::getenv("SHALE_DUAL_RECYCLE");
                 return v && std::strcmp(v, "1") == 0;
             }();
-            if (recycle && idle_refill && goes_on && !ahead && co_used.empty() &&
+            if (transfer) {
+                const auto start = Clock::now();
+                ss.kept.leave();
+                engine.transfer_prompt(admit + 1);
+                sl.transferred = true;
+                std::fprintf(stderr, "dual-transfer slot=%d cached=%d ms=%.2f\n",
+                             admit, engine.cached_experts(), ms_since(start));
+            } else if (recycle && idle_refill && goes_on && !ahead && co_used.empty() &&
                 sl.held.size() >= 131072 && admit_max >= 256 && slots[1 - admit].active &&
                 engine.needs_idle_refill()) {
                 const auto start = Clock::now();

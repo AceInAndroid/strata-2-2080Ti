@@ -2084,6 +2084,27 @@ void Engine::hold(int s) {
     take_bound(s);
 }
 
+// A destination is reserved by BGEN. Its former contents are disposable.
+// Move all per-sequence recordings together with the addresses they captured.
+bool Engine::can_transfer_prompt(int slot) const {
+    return bound_ == 0 && slot > 0 && slot < sequences() && opt_.batch == 2 &&
+           !win_ && step_seqs_.empty() && !next_ && !split_ && !opt_.kv_resident &&
+           decode_graph_sm75() && draft_h_from_residual() && streams() == 4 &&
+           !kv_.empty() && images_.empty() && seqs_[slot].images.empty();
+}
+
+void Engine::transfer_prompt(int slot) {
+    if (!can_transfer_prompt(slot)) throw std::logic_error("invalid sequence transfer");
+    on_state_barrier();
+    OnCard here(device_, split_);
+    ck(cudaStreamSynchronize(cs(st_)), "transfer prompt");
+    park_bound();
+    std::swap(seqs_[0], seqs_[slot]);
+    seqs_[slot].ahead_pos = -1;
+    take_bound(0);
+    reset();
+}
+
 void Engine::bind(int s) {
     if (s < 0 || s >= (int) seqs_.size()) throw std::logic_error("bind: no such sequence");
     if (win_ > 0) throw std::logic_error("bind: a window's tokens are not kept yet");
@@ -11136,6 +11157,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                    "step");
             }
     };
+    // Step recordings are shared across sequences. Include physical ownership
+    // as well as logical IDs (snapshot destinations use the logical IDs).
+    static const bool transfer = std::getenv("SHALE_DUAL_TRANSFER") != nullptr;
+    const auto graph_seq = [&](int id) {
+        if (!transfer || opt_.batch != 2) return id;
+        const auto address = [&](int j) { return reinterpret_cast<uintptr_t>(j == bound_ ? state_ : seqs_[j].state); };
+        int rank = 0;
+        for (int j = 0; j < 3; ++j) rank += address(j) < address(id);
+        return id * 3 + rank;
+    };
     bool out_done[2] = {false, false};   // the halves whose logits are on their way
     // Once every layer has shown it routes on the card, the step's layers and its logits are one recording, as
     // run()'s are: the card waited 2 to 4 microseconds from one recording to the next, four of them a layer, and
@@ -11145,12 +11176,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
     }
+    static const bool trace_dual = std::getenv("SHALE_DUAL_STATS") != nullptr;
+    bool graph_hit = false;
     if (whole) {
         const int64_t keep = pos_;
         std::vector<int> wkey{R, picks ? 1 : 0, bell_ ? (bell_defer_ ? 2 : 1) : 0};
         for (int i = 0; i < R; ++i) {
             pos_ = at[(size_t) i];
-            wkey.push_back(rseq[(size_t) i]);
+            wkey.push_back(graph_seq(rseq[(size_t) i]));
             wkey.push_back(rsnap[(size_t) i] ? 1 : 0);
             wkey.push_back(guesses ? 1 : 0);
             for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
@@ -11177,6 +11210,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 }
                 logits_rows(0, R);
             };
+        if (trace_dual && n == 2) {
+            auto prior = step_passes_.find(wkey);
+            graph_hit = prior != step_passes_.end() && prior->second;
+        }
         if (tail_by_rows()) {
             step_replay(step_passes_, wkey, whole_work);
         } else {
@@ -11219,7 +11256,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             std::vector<int> hkey{m, 1000 + r0};
             for (int i = r0; i < r0 + m; ++i) {
                 pos_ = at[(size_t) i];
-                hkey.push_back(rseq[(size_t) i]);
+                hkey.push_back(graph_seq(rseq[(size_t) i]));
                 hkey.push_back(head_key(il, 1));
                 if (guesses) hkey.push_back(rsnap[(size_t) i] ? 1 : 0);
             }
@@ -11316,7 +11353,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             key.assign(1, R);
             for (int i = 0; i < R; ++i) {
                 pos_ = at[(size_t) i];
-                key.push_back(rseq[(size_t) i]);
+                key.push_back(graph_seq(rseq[(size_t) i]));
                 key.push_back(head_key(il, 1));
                 if (guesses) key.push_back(rsnap[(size_t) i] ? 1 : 0);   // a recording that leaves the state
             }
@@ -11401,7 +11438,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
         if (tail_by_rows()) {   // the rows' own states: recorded by their sequences
             std::vector<int> tkey{R, tail_key(il, R)};
-            for (int i = 0; i < R; ++i) tkey.push_back(rseq[(size_t) i]);
+            for (int i = 0; i < R; ++i) tkey.push_back(graph_seq(rseq[(size_t) i]));
             rows_of_ = rows.data();
             n_rows_of_ = R;
             if (replay && L.fixed) {
@@ -11435,6 +11472,15 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } else {
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         ck(cudaStreamSynchronize(cs(st_)), "step");
+    }
+    if (trace_dual && n == 2 && guesses && opt_.batch == 2) {
+        static thread_local int calls = 0, hits = 0, full = 0;
+        hits += graph_hit;
+        full += all_cached();
+        if (++calls == 64) {
+            std::fprintf(stderr, "dual-graph steps=64 hits=%d resident=%d cached=%d\n", hits, full, cached_);
+            calls = hits = full = 0;
+        }
     }
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
