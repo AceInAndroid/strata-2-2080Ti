@@ -33,6 +33,15 @@ server beyond `127.0.0.1` without `--api-key`. As an alternative to shell comman
 ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools. Setup does not make an unsupported model or
 backend compatible.
 
+## SM75 Qwen4 release regression
+
+For future SM75 stability and release tests include the two-client scenario in
+[benchmarks/dev31i_agent.py](benchmarks/dev31i_agent.py). Start with a 225,280-token prompt,
+interrupt its prefill twice, then interleave short requests with 20 follow-ups and 1–10 second
+simulated tool delays. Check both exact resume offsets and the answers. Include simultaneous
+longer generations and report measured TTFT separately from decode rate. Record failures and
+any skipped checks explicitly. Run on a test instance when the production GPU is idle.
+
 ## Working on the code
 
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and

@@ -768,7 +768,10 @@ private:
     static size_t drop_of(const std::vector<int64_t>& pos) {
         size_t drop = 0;
         int64_t gap = INT64_MAX;
-        for (size_t k = 0; k + 2 < pos.size(); ++k) {
+        // On long conversations a single turn can add both a turn boundary
+        // and a last-token mark. Keep the preceding turn as a branch point.
+        const size_t recent = pos.size() >= 7 && pos.back() >= 131072 ? 4 : 2;
+        for (size_t k = 0; k + recent < pos.size(); ++k) {
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
@@ -844,6 +847,14 @@ private:
         const int64_t end = s.marks.back().pos, from = saved(s);
         cut(s, end);
         const size_t bytes = (size_t) (end - from) * e_.row_bytes();
+        // An oversized conversation cannot fit even after evicting every peer.
+        // Preserve those peers and report the actual row allocation required.
+        const size_t limit = (size_t) o_.park_mib << 20;
+        if (bytes > limit) {
+            if (o_.log) std::fprintf(o_.log, "strata-poly: parking skipped rows=%lld bytes=%zu limit=%zu\n",
+                                     (long long) (end - from), bytes, limit);
+            return false;
+        }
         const BlobPtr b = from < end && fit(bytes, keep) ? blob(bytes) : nullptr;
         if (from < end && !b) {
             say("skipped", end, t0, slots_.size());

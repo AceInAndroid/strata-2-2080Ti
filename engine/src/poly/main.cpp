@@ -2347,7 +2347,11 @@ int serve(Session& ss) {
         if (std::getenv("SHALE_PARITY_TRACE"))
             std::fprintf(stderr, "parity-request n=%lld reason=%s produced=%lld\n", n, r.finish, (long long) r.produced);
         // Finish admission before DONE so a capacity error stays request-local.
-        if (admit >= 0 && !ahead) {
+        // BYIELD already copied the partial sequence to the reserved slot.
+        // Fast yield can drop sequence zero's metadata, so normal admission
+        // would replace the saved prefix with an empty vector on a BGEN retry.
+        const bool suspended = admit >= 0 && r.gave_way >= 0 && gives_to == admit;
+        if (admit >= 0 && !ahead && !suspended) {
             try {
                 engine.copy_seq(0, admit + 1);
             } catch (const strata::poly::KvFull& e) {
@@ -2382,7 +2386,11 @@ int serve(Session& ss) {
         std::fflush(stdout);
         engine.trim();
         ss.kept.release();
-        if (admit >= 0) {
+        if (suspended) {
+            // The gateway still waits for BADM after DONE before it can retry.
+            std::printf("BADM %d 0\n", admit);
+            std::fflush(stdout);
+        } else if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
                                  n + 2 <= engine.max_context();
